@@ -14,10 +14,10 @@
   ],
   "config_flow": true,
   "dependencies": [],
-  "documentation": "https://github.com/daviddecrock/smart-device-manager",
+  "documentation": "https://github.com/daviddecrock/smart-device-manager-public",
   "integration_type": "hub",
   "iot_class": "calculated",
-  "issue_tracker": "https://github.com/daviddecrock/smart-device-manager/issues",
+  "issue_tracker": "https://github.com/daviddecrock/smart-device-manager-public/issues",
   "requirements": [],
   "single_config_entry": true,
   "version": "0.13.0"
