@@ -1,0 +1,15 @@
+name: Idee of verzoek / Feature request
+description: Stel een nieuwe functie of een nieuw apparaattype voor / Suggest a feature or device type
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Wat wil je kunnen doen? / What do you want to be able to do?
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Voorbeeld / Example
+      description: Welk apparaat of welke automatisering heb je in gedachten? / Which device or automation do you have in mind?

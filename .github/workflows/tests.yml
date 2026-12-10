@@ -1,0 +1,96 @@
+name: Tests
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    if: github.event_name != 'pull_request' || github.event.repository.private == false || github.event.pull_request.head.repo.full_name == github.repository
+    name: Ruff, Hassfest and HACS validation
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64"]') || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Prepare Ruff environment
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ruff-venv"
+          "$RUNNER_TEMP/ruff-venv/bin/python" -m pip install --disable-pip-version-check "ruff==0.17.6"
+
+      - name: Run Ruff
+        run: |
+          "$RUNNER_TEMP/ruff-venv/bin/ruff" check --select E4,E7,E9,F,B023 custom_components/smart_device_manager tests
+
+      - name: Check Docker availability
+        run: |
+          docker --version
+          docker info
+
+      - name: Hassfest
+        uses: home-assistant/actions/hassfest@9e9565e68f5a70d874202871f4c4064d23814235
+
+      - name: HACS
+        if: github.event.repository.private == false
+        uses: hacs/action@1ebf01c408f29afcb6406bd431bc98fd8cbb15aa
+        with:
+          category: integration
+
+      - name: HACS validation unavailable for private repository
+        if: github.event.repository.private == true
+        run: echo "HACS validation is deferred until this repository is public."
+
+  tests:
+    if: github.event_name != 'pull_request' || github.event.repository.private == false || github.event.pull_request.head.repo.full_name == github.repository
+    name: Python and JavaScript tests (HA ${{ matrix.ha_version }})
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64"]') || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ha_version: "2026.9.2"
+            requirements_file: requirements_test_2026_9.txt
+          - ha_version: "2026.11.1"
+            requirements_file: requirements_test.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Show versions
+        run: |
+          python3 --version
+          node --version
+
+      - name: Prepare isolated Python environment
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/sdm-test-venv"
+          echo "SDM_TEST_VENV=$RUNNER_TEMP/sdm-test-venv" >> "$GITHUB_ENV"
+
+      - name: Install Python dependencies
+        run: |
+          "$SDM_TEST_VENV/bin/python" -m pip install --disable-pip-version-check -r "${{ matrix.requirements_file }}"
+
+      - name: Run Python tests
+        run: |
+          # The dedicated scale workflow runs tests/test_scale.py on demand.
+          # Synthetic regression fixtures are included automatically.
+          "$SDM_TEST_VENV/bin/python" -m pytest -q -n 2 --durations=20 --ignore=tests/test_scale.py
+
+      - name: Run JavaScript tests
+        run: node --test tests/test_migration.js tests/test_frontend_layout.js

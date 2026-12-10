@@ -1,0 +1,39 @@
+name: Validate
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.repository.full_name || github.repository }}-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    if: github.event_name != 'pull_request' || github.event.repository.private == false || github.event.pull_request.head.repo.full_name == github.repository
+    name: Hassfest and HACS (scheduled/manual)
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64"]') || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Check Docker availability
+        run: |
+          docker --version
+          docker info
+
+      - name: Hassfest
+        uses: home-assistant/actions/hassfest@9e9565e68f5a70d874202871f4c4064d23814235
+
+      - name: HACS
+        if: github.event.repository.private == false
+        uses: hacs/action@1ebf01c408f29afcb6406bd431bc98fd8cbb15aa
+        with:
+          category: integration
+
+      - name: HACS validation unavailable for private repository
+        if: github.event.repository.private == true
+        run: echo "HACS validation is deferred until this repository is public."

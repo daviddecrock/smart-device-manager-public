@@ -1,0 +1,24 @@
+{
+  "domain": "smart_device_manager",
+  "name": "Smart Device Manager",
+  "after_dependencies": [
+    "frontend",
+    "http",
+    "lovelace",
+    "mqtt",
+    "panel_custom",
+    "websocket_api"
+  ],
+  "codeowners": [
+    "@daviddecrock"
+  ],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/daviddecrock/smart-device-manager",
+  "integration_type": "hub",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/daviddecrock/smart-device-manager/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "0.13.0"
+}

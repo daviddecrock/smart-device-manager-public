@@ -1,0 +1,188 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Smart Device Manager",
+        "description": "Smart Device Manager inventories your existing devices and entities and reads your Zigbee2MQTT devices. Nothing is changed or controlled. Do you want to add the integration?"
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Smart Device Manager is already set up."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Smart Device Manager settings",
+        "data": {
+          "base_topic": "Zigbee2MQTT base topic"
+        },
+        "data_description": {
+          "base_topic": "Default 'zigbee2mqtt'. Found in Zigbee2MQTT under Settings → MQTT → Base topic."
+        }
+      }
+    },
+    "error": {
+      "base_topic_not_text": "The MQTT base topic must be text.",
+      "base_topic_empty": "The MQTT base topic cannot be empty.",
+      "base_topic_invalid_characters": "The MQTT base topic cannot contain wildcards or null characters.",
+      "base_topic_invalid_unicode": "The MQTT base topic contains invalid Unicode characters.",
+      "base_topic_too_long": "The MQTT base topic exceeds the MQTT length limit."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "devices": {
+        "name": "Devices"
+      },
+      "entities": {
+        "name": "Entities"
+      },
+      "zigbee_devices": {
+        "name": "Zigbee devices"
+      },
+      "zigbee_bridge": {
+        "name": "Zigbee2MQTT status"
+      }
+    }
+  },
+  "config_subentries": {
+    "logical_device": {
+      "initiate_flow": {
+        "user": "Add logical device",
+        "reconfigure": "Change source"
+      },
+      "entry_type": "Logical device",
+      "step": {
+        "user": {
+          "title": "Add logical device",
+          "description": "Choose how you want to add the logical device.",
+          "data": {
+            "creation_mode": "Method"
+          }
+        },
+        "sources": {
+          "title": "Link sources",
+          "description": "Choose the physical source to use. For buttons, you can optionally add a second button source. SDM never automatically switches to another physical source.",
+          "data": {
+            "source_primary": "Primary source",
+            "source_fallback": "Additional button source (optional)",
+            "event_map": "Action translation (optional)"
+          },
+          "data_description": {
+            "event_map": "One line per action, for example: toggle=press or 1_single=button1_single. This keeps your automations working if you use a button from another brand."
+          }
+        },
+        "reconfigure": {
+          "title": "Change source",
+          "description": "Choose a different physical source, for example after replacing a device. For buttons, you can also configure a second button source. The logical entity and your automations stay unchanged.",
+          "data": {
+            "name": "Name",
+            "source_primary": "Primary source",
+            "source_fallback": "Fallback source (optional)",
+            "event_map": "Action translation (optional)"
+          },
+          "data_description": {
+            "event_map": "One line per action, for example: toggle=press or 1_single=button1_single. This keeps your automations working if you use a button from another brand."
+          }
+        },
+        "manual": {
+          "title": "Manual logical device",
+          "description": "Give the device a name and choose one capability. The entity will be named SDM followed by your name.",
+          "data": {
+            "name": "Name",
+            "type": "Capability"
+          }
+        },
+        "device": {
+          "title": "Select physical device",
+          "description": "Select one physical Home Assistant device. SDM automatically discovers the supported entities attached to it.",
+          "data": {
+            "device_id": "Physical device"
+          }
+        },
+        "device_confirm": {
+          "title": "Review discovered capabilities",
+          "description": "Review the capabilities discovered by SDM. Optionally change the logical device name, then confirm to create all discovered capabilities together.",
+          "data": {
+            "name": "Logical device name"
+          }
+        }
+      },
+      "error": {
+        "own_entity": "Pick an entity from another device, not from Smart Device Manager itself.",
+        "same_source": "The additional button source must differ from the primary button source.",
+        "same_device": "The two button sources must belong to different physical devices.",
+        "bad_event_map": "Use exactly one equals sign per line, for example source=logical.",
+        "unknown_action": "An action left of the equals sign does not exist on the selected button(s).",
+        "required": "Enter a name."
+      },
+      "abort": {
+        "reconfigure_successful": "Source updated.",
+        "no_buttons": "No Zigbee buttons found. Check that Zigbee2MQTT is online and the MQTT integration works.",
+        "step_data_missing": "This setup step has expired. Start adding the logical device again.",
+        "invalid_parent": "The selected parent logical device is no longer available. Refresh the list and try again.",
+        "no_compatible_devices": "No physical devices with supported, enabled entities were found.",
+        "invalid_device": "The selected physical device no longer exists. Refresh the list and try again.",
+        "device_inventory_incomplete": "Not all supported entities on this device are available. Make the device available and try again; SDM did not create anything.",
+        "no_supported_capabilities": "No supported capabilities were found for this device.",
+        "device_sources_already_linked": "At least one entity from this physical device is already linked to SDM. Nothing was created to prevent duplicate links.",
+        "device_already_configured": "This physical device has already been added as a logical SDM device.",
+        "device_create_failed": "SDM could not save the capabilities. Nothing was created.",
+        "device_created": "The physical device and its discovered capabilities were added as a logical SDM device.",
+        "device_inventory_changed": "The entities on this device changed after review. Restart the setup to review the current capabilities. Nothing was created.",
+        "device_split_across_groups": "The capabilities of this physical device are already split across multiple logical SDM devices. SDM will not merge them automatically and made no changes."
+      }
+    }
+  },
+  "services": {
+    "where_used": {
+      "name": "Where used",
+      "description": "Shows which automations, scripts, scenes and groups use an entity. Leave the entity empty for an overview of all your logical devices.",
+      "fields": {
+        "entity_id": {
+          "name": "Entity",
+          "description": "The entity to check. Leave empty for all logical devices."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "integration_not_loaded": {
+      "message": "Smart Device Manager is not loaded."
+    },
+    "logical_device_not_found": {
+      "message": "The selected logical device could not be found. Refresh the overview and try again."
+    },
+    "source_changed": {
+      "message": "The physical source has changed since this action was prepared. Refresh and try again."
+    },
+    "replacement_unavailable": {
+      "message": "The selected replacement is no longer available or does not pass the safety checks."
+    },
+    "replacement_blocked": {
+      "message": "The replacement cannot be completed safely. Check the device and capability mappings."
+    },
+    "missing_capabilities_choice": {
+      "message": "Choose whether to keep or remove the missing capabilities."
+    },
+    "missing_capabilities_changed": {
+      "message": "The missing capabilities have changed. Review the replacement again."
+    },
+    "migration_not_safe": {
+      "message": "The migration was blocked because one or more files or references could not be processed safely. Check the migration history."
+    },
+    "migration_failed": {
+      "message": "The migration could not be completed. Check the migration history for details."
+    },
+    "rollback_blocked": {
+      "message": "The rollback was blocked to prevent overwriting changes made after the migration. Review the migration history."
+    },
+    "rollback_failed": {
+      "message": "The rollback could not be completed. Check the migration history and recovery details."
+    },
+    "operation_failed": {
+      "message": "The requested operation could not be completed. Refresh the overview and try again."
+    }
+  }
+}

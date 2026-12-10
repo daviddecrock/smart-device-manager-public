@@ -1,0 +1,59 @@
+name: SDM Scale Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scale-test:
+    name: Synthetic Home Assistant scale test
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64"]') || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    steps:
+      - name: Check out selected ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 1
+
+      - name: Show Python version
+        run: python3 --version
+
+      - name: Prepare isolated Python environment
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/sdm-scale-venv"
+          echo "SDM_TEST_VENV=$RUNNER_TEMP/sdm-scale-venv" >> "$GITHUB_ENV"
+
+      - name: Install test dependencies
+        run: |
+          "$SDM_TEST_VENV/bin/python" -m pip install --disable-pip-version-check -r requirements_test.txt
+
+      - name: Run synthetic scale campaign
+        run: |
+          "$SDM_TEST_VENV/bin/python" -m pytest -q -s tests/test_scale.py
+
+      - name: Upload scale results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sdm-scale-results
+          path: sdm-scale-results.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Publish scale results in run summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f sdm-scale-results.json ]; then
+            echo "## SDM scale-test results" >> "$GITHUB_STEP_SUMMARY"
+            echo '```json' >> "$GITHUB_STEP_SUMMARY"
+            cat sdm-scale-results.json >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## SDM scale-test results" >> "$GITHUB_STEP_SUMMARY"
+            echo "No result file was produced. Check the test step logs." >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Tests
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Editors en systeem
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Nooit uploaden: gegevens uit je eigen Home Assistant
+config_entry-*.json
+*.storage
+secrets.yaml
+/automations.yaml
+/configuration.yaml
+/scripts.yaml
+/packages/
+/smart_device_manager.storage
+/sdm_rollback_debug.json
+
+# Lokale exports, screenshots en notities uit een HA-installatie
+/printscreen.jpg
+/printscreen2.jpg
+/printscreen3.jpg
+/tekst
+
+# Lokale HA-databases en back-ups
+/home-assistant_v2.db
+/home-assistant_v2.db-shm
+/home-assistant_v2.db-wal
+/backups/

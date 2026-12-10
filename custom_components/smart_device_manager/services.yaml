@@ -1,0 +1,6 @@
+where_used:
+  fields:
+    entity_id:
+      required: false
+      selector:
+        entity:

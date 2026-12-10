@@ -1,0 +1,188 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Smart Device Manager",
+        "description": "Smart Device Manager inventariseert je bestaande apparaten en entiteiten en leest je Zigbee2MQTT-apparaten. Er wordt niets gewijzigd of bediend. Wil je de integratie toevoegen?"
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Smart Device Manager is al toegevoegd."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Smart Device Manager instellingen",
+        "data": {
+          "base_topic": "Zigbee2MQTT basistopic"
+        },
+        "data_description": {
+          "base_topic": "Standaard 'zigbee2mqtt'. Te vinden in Zigbee2MQTT onder Instellingen → MQTT → Base topic."
+        }
+      }
+    },
+    "error": {
+      "base_topic_not_text": "Het MQTT-basistopic moet tekst zijn.",
+      "base_topic_empty": "Het MQTT-basistopic mag niet leeg zijn.",
+      "base_topic_invalid_characters": "Het MQTT-basistopic mag geen wildcards of nultekens bevatten.",
+      "base_topic_invalid_unicode": "Het MQTT-basistopic bevat ongeldige Unicode-tekens.",
+      "base_topic_too_long": "Het MQTT-basistopic is langer dan de MQTT-limiet."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "devices": {
+        "name": "Apparaten"
+      },
+      "entities": {
+        "name": "Entiteiten"
+      },
+      "zigbee_devices": {
+        "name": "Zigbee-apparaten"
+      },
+      "zigbee_bridge": {
+        "name": "Zigbee2MQTT status"
+      }
+    }
+  },
+  "config_subentries": {
+    "logical_device": {
+      "initiate_flow": {
+        "user": "Logisch apparaat toevoegen",
+        "reconfigure": "Koppeling wijzigen"
+      },
+      "entry_type": "Logisch apparaat",
+      "step": {
+        "user": {
+          "title": "Logisch apparaat toevoegen",
+          "description": "Kies hoe je het logische apparaat wilt toevoegen.",
+          "data": {
+            "creation_mode": "Methode"
+          }
+        },
+        "sources": {
+          "title": "Bronnen koppelen",
+          "description": "Kies de fysieke bron die je wilt gebruiken. Bij een knop kun je optioneel een tweede knopbron toevoegen. SDM schakelt nooit automatisch over op een andere fysieke bron.",
+          "data": {
+            "source_primary": "Hoofdbron",
+            "source_fallback": "Extra knopbron (optioneel)",
+            "event_map": "Vertaling van acties (optioneel)"
+          },
+          "data_description": {
+            "event_map": "Een regel per actie, bijvoorbeeld: toggle=druk of 1_single=knop1_enkel. Zo blijven je automatiseringen werken als je een knop van een ander merk gebruikt."
+          }
+        },
+        "reconfigure": {
+          "title": "Koppeling wijzigen",
+          "description": "Kies een andere fysieke bron, bijvoorbeeld nadat je een apparaat hebt vervangen. Voor knoppen kun je ook een tweede knopbron instellen. De logische entiteit en je automatiseringen blijven ongewijzigd.",
+          "data": {
+            "name": "Naam",
+            "source_primary": "Hoofdbron",
+            "source_fallback": "Reservebron (optioneel)",
+            "event_map": "Vertaling van acties (optioneel)"
+          },
+          "data_description": {
+            "event_map": "Een regel per actie, bijvoorbeeld: toggle=druk of 1_single=knop1_enkel. Zo blijven je automatiseringen werken als je een knop van een ander merk gebruikt."
+          }
+        },
+        "manual": {
+          "title": "Handmatig logisch apparaat",
+          "description": "Geef het apparaat een naam en kies één functie. De entiteit krijgt de naam SDM gevolgd door jouw naam.",
+          "data": {
+            "name": "Naam",
+            "type": "Functie"
+          }
+        },
+        "device": {
+          "title": "Fysiek apparaat selecteren",
+          "description": "Selecteer één fysiek Home Assistant-apparaat. SDM zoekt automatisch de ondersteunde entiteiten die eraan gekoppeld zijn.",
+          "data": {
+            "device_id": "Fysiek apparaat"
+          }
+        },
+        "device_confirm": {
+          "title": "Gevonden functies controleren",
+          "description": "Controleer de door SDM herkende functies. Geef het logische apparaat eventueel een andere naam en bevestig om alle gevonden functies samen aan te maken.",
+          "data": {
+            "name": "Naam van het logische apparaat"
+          }
+        }
+      },
+      "error": {
+        "own_entity": "Kies een entiteit van een ander apparaat, niet van Smart Device Manager zelf.",
+        "same_source": "De extra knopbron moet verschillen van de eerste knopbron.",
+        "same_device": "De twee knopbronnen moeten op verschillende fysieke apparaten zitten.",
+        "bad_event_map": "Gebruik per regel precies één gelijkheidsteken, bijvoorbeeld bron=logisch.",
+        "unknown_action": "Een actie links van het gelijkheidsteken komt niet voor bij de gekozen knop(pen).",
+        "required": "Vul een naam in."
+      },
+      "abort": {
+        "reconfigure_successful": "Koppeling aangepast.",
+        "no_buttons": "Er zijn geen Zigbee-knoppen gevonden. Controleer of Zigbee2MQTT online is en of de MQTT-integratie werkt.",
+        "step_data_missing": "Deze instelstap is verlopen. Start het toevoegen van het logische apparaat opnieuw.",
+        "invalid_parent": "Het gekozen bovenliggende logische apparaat is niet meer beschikbaar. Vernieuw de lijst en probeer opnieuw.",
+        "no_compatible_devices": "Er zijn geen fysieke apparaten met ondersteunde, ingeschakelde entiteiten gevonden.",
+        "invalid_device": "Het gekozen fysieke apparaat bestaat niet meer. Vernieuw de lijst en probeer opnieuw.",
+        "device_inventory_incomplete": "Niet alle ondersteunde entiteiten van dit apparaat zijn beschikbaar. Maak het apparaat beschikbaar en probeer opnieuw; SDM heeft niets aangemaakt.",
+        "no_supported_capabilities": "Er zijn geen ondersteunde functies gevonden voor dit apparaat.",
+        "device_sources_already_linked": "Minstens één entiteit van dit fysieke apparaat is al aan SDM gekoppeld. Er is niets aangemaakt om dubbele koppelingen te voorkomen.",
+        "device_already_configured": "Dit fysieke apparaat is al als logisch SDM-apparaat toegevoegd.",
+        "device_create_failed": "SDM kon de functies niet opslaan. Er is niets aangemaakt.",
+        "device_created": "Het fysieke apparaat en de gevonden functies zijn als logisch SDM-apparaat aangemaakt.",
+        "device_inventory_changed": "De entiteiten van dit apparaat zijn gewijzigd sinds de controle. Start het toevoegen opnieuw om de actuele functies te bekijken. Er is niets aangemaakt.",
+        "device_split_across_groups": "De functies van dit fysieke apparaat zijn al verdeeld over meerdere logische SDM-apparaten. SDM voegt ze niet automatisch samen en heeft niets gewijzigd."
+      }
+    }
+  },
+  "services": {
+    "where_used": {
+      "name": "Waar gebruikt",
+      "description": "Toont in welke automatiseringen, scripts, scenes en groepen een entiteit voorkomt. Laat de entiteit leeg voor een overzicht van al je logische apparaten.",
+      "fields": {
+        "entity_id": {
+          "name": "Entiteit",
+          "description": "De entiteit om te controleren. Leeg laten voor alle logische apparaten."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "integration_not_loaded": {
+      "message": "Smart Device Manager is niet geladen."
+    },
+    "logical_device_not_found": {
+      "message": "Het gekozen logische apparaat is niet gevonden. Vernieuw het overzicht en probeer opnieuw."
+    },
+    "source_changed": {
+      "message": "De fysieke bron is gewijzigd sinds deze actie werd voorbereid. Vernieuw en probeer opnieuw."
+    },
+    "replacement_unavailable": {
+      "message": "De gekozen vervanger is niet langer beschikbaar of voldoet niet aan de veiligheidscontroles."
+    },
+    "replacement_blocked": {
+      "message": "De vervanging kan niet veilig worden uitgevoerd. Controleer de apparaat- en functiekoppelingen."
+    },
+    "missing_capabilities_choice": {
+      "message": "Kies of je de ontbrekende functies wilt bewaren of verwijderen."
+    },
+    "missing_capabilities_changed": {
+      "message": "De ontbrekende functies zijn gewijzigd. Controleer de vervanging opnieuw."
+    },
+    "migration_not_safe": {
+      "message": "De migratie is geblokkeerd omdat bestanden of verwijzingen niet veilig konden worden verwerkt. Controleer de migratiegeschiedenis."
+    },
+    "migration_failed": {
+      "message": "De migratie kon niet worden afgerond. Controleer de migratiegeschiedenis voor details."
+    },
+    "rollback_blocked": {
+      "message": "Het terugdraaien is geblokkeerd om te voorkomen dat latere wijzigingen worden overschreven. Controleer de migratiegeschiedenis."
+    },
+    "rollback_failed": {
+      "message": "Het terugdraaien kon niet worden afgerond. Controleer de migratiegeschiedenis en herstelgegevens."
+    },
+    "operation_failed": {
+      "message": "De gevraagde bewerking kon niet worden uitgevoerd. Vernieuw het overzicht en probeer opnieuw."
+    }
+  }
+}

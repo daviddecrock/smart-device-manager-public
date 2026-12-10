@@ -1,0 +1,110 @@
+{
+  "source_branch": "synthetic-test-data",
+  "develop_ref": "f26053ffb8dfea4e010d4899ffb99b01489c277a",
+  "scenario": "Synthetic rollback regression covering automation edits, deleted items, dashboard references, partial restore and retry.",
+  "transactions": [
+    {
+      "id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      "status": "rolled_back",
+      "mappings": [
+        {
+          "original_entity_id": "cover.previous_device",
+          "sdm_entity_id": "cover.sdm_previous_device"
+        }
+      ],
+      "original_text": "- id: 'previous'\n  alias: Previous device\n  action:\n    entity_id: cover.previous_device\n",
+      "migrated_text": "- id: 'previous'\n  alias: Previous device\n  action:\n    entity_id: cover.sdm_previous_device\n",
+      "original_sha256": "86d07d944725bc739d0988cff5007228d06ea3f1e61e9d1c14536c2742b93324",
+      "migrated_sha256": "3e989d67cb7dc6fbaf2dd0d31c2fb0d4daa7ffbb58d2b0aad1ad4bfdd98af871"
+    },
+    {
+      "id": "11111111-2222-4333-8444-555555555555",
+      "status": "rollback_pending",
+      "mappings": [
+        {
+          "original_entity_id": "cover.test_cover",
+          "sdm_entity_id": "cover.sdm_test_cover"
+        }
+      ],
+      "original_text": "- id: 'automation_main'\n  alias: Test cover automation\n  action:\n    entity_id: cover.test_cover\n- id: 'automation_secondary'\n  alias: Secondary test cover automation\n  action:\n    entity_id: cover.test_cover\n- id: 'deleted_before_rollback_a'\n  alias: Deleted test automation A\n  action:\n    entity_id: cover.test_cover\n- id: 'deleted_before_rollback_b'\n  alias: Deleted test automation B\n  action:\n    entity_id: cover.test_cover\n",
+      "migrated_text": "- id: 'automation_main'\n  alias: Test cover automation\n  action:\n    entity_id: cover.sdm_test_cover\n- id: 'automation_secondary'\n  alias: Secondary test cover automation\n  action:\n    entity_id: cover.sdm_test_cover\n- id: 'deleted_before_rollback_a'\n  alias: Deleted test automation A\n  action:\n    entity_id: cover.sdm_test_cover\n- id: 'deleted_before_rollback_b'\n  alias: Deleted test automation B\n  action:\n    entity_id: cover.sdm_test_cover\n",
+      "original_sha256": "1fa7f2d7e59999747e6f529024fc42e07d7e45bc4e981d9e2d7310885e1f68f5",
+      "migrated_sha256": "9caba0dc982097a42babc1e6cb2f00425aa14f94e77210682f5b5695f2534f4e"
+    }
+  ],
+  "current_automations": "- id: 'automation_main'\n  alias: Test cover automation\n  action:\n    entity_id: cover.sdm_test_cover\n- id: 'automation_secondary'\n  alias: Secondary test cover automation\n  action:\n    entity_id: cover.sdm_test_cover\n- id: 'automation_previous'\n  alias: Previous physical device\n  action:\n    entity_id: cover.previous_device\n",
+  "dashboards": [
+    {
+      "path": ".storage/lovelace.dashboard_alpha",
+      "backup_id": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+      "original_text": "{\"data\":{\"config\":{\"views\":[{\"title\":\"Overview\"},{\"sections\":[null,{\"cards\":[null,null,{\"entities\":[{\"entity\":\"cover.test_cover\"}]}]}]}]}}}",
+      "original_sha256": "72e7257032196d239e9bc6d88011fdcdd6f2f50616cdf1e3f8f083f1d342c79a",
+      "migrated_sha256": "1eaf19be1a8033fcee94c629a05d27730f85b7f79d5024150257f08d23ab06ff",
+      "rollback_references": [
+        {
+          "location": "views[1].sections[1].cards[2].entities[0].entity",
+          "entity_id": "cover.test_cover",
+          "target_entity_id": "cover.sdm_test_cover"
+        }
+      ],
+      "migrated_config_sha256": "0c3985f750ce9abdaefb00be940ff7c560a940a4ec9e0d16409a571ef1990e03",
+      "mode": 420,
+      "kind": "dashboard_storage",
+      "url_path": "dashboard-alpha"
+    },
+    {
+      "path": ".storage/lovelace.dashboard_beta",
+      "backup_id": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+      "original_text": "{\"data\":{\"config\":{\"views\":[{\"title\":\"Overview\"},{\"sections\":[null,{\"cards\":[null,null,{\"entities\":[{\"entity\":\"cover.test_cover\"}]}]}]}]}}}",
+      "original_sha256": "72e7257032196d239e9bc6d88011fdcdd6f2f50616cdf1e3f8f083f1d342c79a",
+      "migrated_sha256": "1eaf19be1a8033fcee94c629a05d27730f85b7f79d5024150257f08d23ab06ff",
+      "rollback_references": [
+        {
+          "location": "views[1].sections[1].cards[2].entities[0].entity",
+          "entity_id": "cover.test_cover",
+          "target_entity_id": "cover.sdm_test_cover"
+        }
+      ],
+      "migrated_config_sha256": "0c3985f750ce9abdaefb00be940ff7c560a940a4ec9e0d16409a571ef1990e03",
+      "mode": 420,
+      "kind": "dashboard_storage",
+      "url_path": "dashboard-beta"
+    },
+    {
+      "path": ".storage/lovelace.dashboard_gamma",
+      "backup_id": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+      "original_text": "{\"data\":{\"config\":{\"views\":[{\"title\":\"Overview\"},null,{\"sections\":[{\"cards\":[null,null,null,null,{\"entities\":[{\"entity\":\"cover.test_cover\"}]}]}]}]}}}",
+      "original_sha256": "37eec17c30ee700380bc641ce749f1f9ccee036d9e07a3202b271b8130990ee6",
+      "migrated_sha256": "5fc171cc7480863f5179c42254be82738932452f4a141173e284ceceaef100c4",
+      "rollback_references": [
+        {
+          "location": "views[2].sections[0].cards[4].entities[0].entity",
+          "entity_id": "cover.test_cover",
+          "target_entity_id": "cover.sdm_test_cover"
+        }
+      ],
+      "migrated_config_sha256": "619f8e867c99dd79c466733a489ee89cf1bf484543840f9126c48e3085f83db6",
+      "mode": 420,
+      "kind": "dashboard_storage",
+      "url_path": "dashboard-gamma"
+    },
+    {
+      "path": ".storage/lovelace.tablet_dashboard_test",
+      "backup_id": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+      "original_text": "{\"data\":{\"config\":{\"views\":[{\"title\":\"Overview\"},null,{\"sections\":[{\"cards\":[null,null,null,{\"entities\":[{\"entity\":\"cover.test_cover\"}]}]}]}]}}}",
+      "original_sha256": "b2f29f278a0d474329007c4298cd87466a7b54093565bb2155d3eb850d9574fe",
+      "migrated_sha256": "cc9f8d4481638de6c6ff1d7c3dffc80824168ba76fb9389661babbfda066f56e",
+      "rollback_references": [
+        {
+          "location": "views[2].sections[0].cards[3].entities[0].entity",
+          "entity_id": "cover.test_cover",
+          "target_entity_id": "cover.sdm_test_cover"
+        }
+      ],
+      "migrated_config_sha256": "2d2a625975607e221ea2dce34b597d8496dc8895b1809cd3932769463e6e5a8f",
+      "mode": 420,
+      "kind": "dashboard_storage",
+      "url_path": "tablet-dashboard-test"
+    }
+  ]
+}
