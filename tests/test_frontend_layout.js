@@ -23,8 +23,19 @@ const sandbox = {
     define() {},
   },
   performance: { now: () => 1 },
-  window: { confirm: () => true, sessionStorage: new MapStorage(), setTimeout, addEventListener() {}, removeEventListener() {} },
+  document: {
+    visibilityState: "visible",
+    listeners: new Map(),
+    addEventListener(name, callback) { this.listeners.set(name, callback); },
+    removeEventListener(name, callback) {
+      if (this.listeners.get(name) === callback) this.listeners.delete(name);
+    },
+  },
+  window: { confirm: () => true, sessionStorage: new MapStorage(), setTimeout, addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; } },
   TextEncoder,
+  CustomEvent: class CustomEvent {
+    constructor(type, options = {}) { this.type = type; this.detail = options.detail; }
+  },
 };
 vm.runInNewContext(
   source + "\nglobalThis.__SdmPanelForTests = SdmPanel;",
@@ -485,6 +496,38 @@ test("reconnecting an existing panel reloads its complete snapshot", () => {
   assert.deepEqual(calls, [true]);
 });
 
+test("returning to the visible browser tab refreshes the active SDM panel", () => {
+  const panel = Object.create(SdmPanel.prototype);
+  const calls = [];
+  panel._hasConnectedOnce = false;
+  panel._hass = {};
+  panel._isPanelRouteActive = () => true;
+  panel._load = (...args) => calls.push(args);
+
+  const originalVisibility = sandbox.document.visibilityState;
+  sandbox.document.visibilityState = "hidden";
+  try {
+    panel.connectedCallback();
+    const handler = sandbox.document.listeners.get("visibilitychange");
+    assert.equal(typeof handler, "function");
+
+    // Moving to another browser tab must not issue a request.
+    handler();
+    assert.deepEqual(calls, []);
+
+    // Returning to SDM forces a complete refresh, even if an earlier
+    // background request failed and set the deferred-load error.
+    sandbox.document.visibilityState = "visible";
+    handler();
+    assert.deepEqual(calls, [[true, true]]);
+
+    panel.disconnectedCallback();
+    assert.equal(sandbox.document.listeners.has("visibilitychange"), false);
+  } finally {
+    sandbox.document.visibilityState = originalVisibility;
+  }
+});
+
 test("route changes are rechecked after Home Assistant commits the browser location", () => {
   const panel = Object.create(SdmPanel.prototype);
   const calls = [];
@@ -540,75 +583,42 @@ test("panel route detection follows the configured Home Assistant url_path", () 
   }
 });
 
-test("SDM navigation records the previous route in Home Assistant history state", () => {
+test("SDM route restoration delegates navigation to Home Assistant's global link handler", () => {
   const panel = Object.create(SdmPanel.prototype);
   const original = {
-    location: sandbox.window.location,
-    history: sandbox.window.history,
-    dispatchEvent: sandbox.window.dispatchEvent,
-    CustomEvent: sandbox.CustomEvent,
+    createElement: sandbox.document.createElement,
+    body: sandbox.document.body,
+    MouseEvent: sandbox.MouseEvent,
   };
-  const pushes = [];
-  const events = [];
-  sandbox.window.location = {
-    pathname: "/lovelace/home",
-    search: "?view=main",
-    hash: "#lights",
+  let appended = null;
+  let dispatched = null;
+  let removed = false;
+  sandbox.document.createElement = (tag) => {
+    assert.equal(tag, "a");
+    return {
+      href: "",
+      style: {},
+      dispatchEvent(event) { dispatched = event; return true; },
+      remove() { removed = true; },
+    };
   };
-  sandbox.window.history = {
-    pushState: (state, title, path) => pushes.push({ state, title, path }),
-  };
-  sandbox.window.dispatchEvent = (event) => { events.push(event); return true; };
-  sandbox.CustomEvent = class {
-    constructor(type, options) {
-      this.type = type;
-      this.detail = options?.detail;
-    }
+  sandbox.document.body = { appendChild(anchor) { appended = anchor; } };
+  sandbox.MouseEvent = class {
+    constructor(type, options) { this.type = type; Object.assign(this, options); }
   };
   try {
-    panel._navigate("/smart-device-manager");
-
-    assert.equal(pushes.length, 1);
-    assert.equal(pushes[0].state.from, "/lovelace/home");
-    assert.equal(pushes[0].title, "");
-    assert.equal(pushes[0].path, "/smart-device-manager");
-    assert.equal(events.length, 1);
-    assert.equal(events[0].type, "location-changed");
-    assert.equal(events[0].detail.replace, false);
+    panel._navigate("/smart-device-manager?tab=logical");
+    assert.equal(appended.href, "/smart-device-manager?tab=logical");
+    assert.equal(dispatched.type, "click");
+    assert.equal(dispatched.bubbles, true);
+    assert.equal(dispatched.cancelable, true);
+    assert.equal(dispatched.composed, true);
+    assert.equal(dispatched.button, 0);
+    assert.equal(removed, true);
   } finally {
-    sandbox.window.location = original.location;
-    sandbox.window.history = original.history;
-    sandbox.window.dispatchEvent = original.dispatchEvent;
-    sandbox.CustomEvent = original.CustomEvent;
-  }
-});
-
-test("restored SDM history entry supports Home Assistant back-route detection", () => {
-  const panel = Object.create(SdmPanel.prototype);
-  const original = {
-    location: sandbox.window.location,
-    history: sandbox.window.history,
-    dispatchEvent: sandbox.window.dispatchEvent,
-    CustomEvent: sandbox.CustomEvent,
-  };
-  const state = { from: "/lovelace/home" };
-  sandbox.window.location = { pathname: "/lovelace/home", search: "", hash: "" };
-  sandbox.window.history = {
-    pushState: (nextState) => Object.assign(state, nextState),
-    get state() { return state; },
-  };
-  sandbox.window.dispatchEvent = () => true;
-  sandbox.CustomEvent = class { constructor(type, options) { this.type = type; this.detail = options?.detail; } };
-  try {
-    panel._navigate("/smart-device-manager");
-    assert.equal(sandbox.window.history.state.from, "/lovelace/home");
-    // This is the same predecessor check used by HA's canGoBack().
-    assert.equal(sandbox.window.history.state.from !== undefined, true);
-  } finally {
-    sandbox.window.location = original.location;
-    sandbox.window.history = original.history;
-    sandbox.window.dispatchEvent = original.dispatchEvent;
-    sandbox.CustomEvent = original.CustomEvent;
+    sandbox.document.createElement = original.createElement;
+    sandbox.document.body = original.body;
+    sandbox.MouseEvent = original.MouseEvent;
   }
 });
 
@@ -659,10 +669,10 @@ test("post-change refresh performs one complete reload", async () => {
   const panel = Object.create(SdmPanel.prototype);
   panel._load = (...args) => calls.push(args);
   await panel._refreshSoon();
-  assert.deepEqual(calls, [[true]]);
+  assert.deepEqual(calls, [[true, true]]);
 });
 
-test("overview requests are serialized and queued tab loads run afterward", async () => {
+test("overview requests are serialized and queued post-change refreshes run afterward", async () => {
   const requests = [];
   const resolvers = [];
   const panel = Object.create(SdmPanel.prototype);
@@ -681,11 +691,14 @@ test("overview requests are serialized and queued tab loads run afterward", asyn
   panel.shadowRoot = { getElementById: () => ({ textContent: "" }) };
 
   const first = panel._load(true);
-  panel._tab = "groups";
-  await panel._load(true);
+  // A deletion/configuration change can happen while the overview tab is
+  // active and an older snapshot request is still running. This refresh must
+  // be queued rather than discarded as a periodic background refresh.
+  await panel._refreshSoon();
 
   assert.equal(requests.length, 1, "a second request must not overlap the first");
   assert.equal(panel._loadQueued, true);
+  assert.equal(panel._loadQueuedForceRefresh, true);
 
   resolvers[0]({ version: "overview", discovery_loaded: false });
   await first;
@@ -702,6 +715,116 @@ test("overview requests are serialized and queued tab loads run afterward", asyn
   assert.equal(panel._data.version, "groups");
 });
 
+
+test("initial overview keeps the loading view while an automatic retry is pending", async () => {
+  const originalSetTimeout = sandbox.window.setTimeout;
+  const originalClearTimeout = sandbox.window.clearTimeout;
+  const originalConsole = sandbox.console;
+  sandbox.window.setTimeout = () => 456;
+  sandbox.window.clearTimeout = () => {};
+  sandbox.console = { warn() {} };
+  try {
+    const panel = Object.create(SdmPanel.prototype);
+    const content = { innerHTML: "", querySelector: () => null };
+    panel._hass = { callWS: async () => { throw Object.assign(new Error("not ready"), { code: "not_ready" }); } };
+    panel._data = null;
+    panel._error = false;
+    panel._deferredLoadError = false;
+    panel._logbookError = false;
+    panel._loadInFlight = false;
+    panel._loadQueued = false;
+    panel._loadQueuedForceRefresh = false;
+    panel._loadRetryTimer = null;
+    panel._loadRetryAttempt = 0;
+    panel._tab = "overview";
+    panel._built = true;
+    panel._lastHtml = "";
+    panel._flowErrorNotice = null;
+    panel.isConnected = true;
+    panel._scheduleStartupRefresh = () => {};
+    panel._renderAll = () => panel._renderContent();
+    panel.shadowRoot = { getElementById: () => content, activeElement: null };
+    panel.t = (key) => ({ loading: "Gegevens laden…", load_error: "Fout", retry: "Opnieuw proberen" }[key] || key);
+
+    await panel._load(true, true);
+
+    assert.equal(panel._loadRetryAttempt, 1);
+    assert.equal(panel._loadRetryTimer, 456);
+    assert.equal(panel._error, false);
+    assert.match(content.innerHTML, /Gegevens laden…/);
+    assert.doesNotMatch(content.innerHTML, /role="alert"/);
+  } finally {
+    sandbox.window.setTimeout = originalSetTimeout;
+    sandbox.window.clearTimeout = originalClearTimeout;
+    sandbox.console = originalConsole;
+  }
+});
+
+test("transient overview failure retries automatically and clears the error after success", async () => {
+  const originalSetTimeout = sandbox.window.setTimeout;
+  const originalClearTimeout = sandbox.window.clearTimeout;
+  const originalConsole = sandbox.console;
+  let retryCallback = null;
+  let calls = 0;
+  sandbox.window.setTimeout = (callback, delay) => {
+    assert.equal(delay, 500);
+    retryCallback = callback;
+    return 123;
+  };
+  sandbox.window.clearTimeout = () => {};
+  sandbox.console = { warn() {} };
+  try {
+    const panel = Object.create(SdmPanel.prototype);
+    panel._hass = {
+      async callWS() {
+        calls += 1;
+        if (calls === 1) throw Object.assign(new Error("temporary unavailable"), { code: "not_ready" });
+        return { version: "recovered", discovery_loaded: false };
+      },
+    };
+    panel._data = { version: "stale", api_contract_version: 1 };
+    panel._error = false;
+    panel._deferredLoadError = false;
+    panel._logbookError = false;
+    panel._migrationBadgeLoaded = true;
+    panel._loadInFlight = false;
+    panel._loadQueued = false;
+    panel._loadQueuedForceRefresh = false;
+    panel._loadRetryTimer = null;
+    panel._loadRetryAttempt = 0;
+    panel._tab = "overview";
+    panel.isConnected = true;
+    const content = { innerHTML: "", querySelector: () => null };
+    panel._built = true;
+    panel._lastHtml = "";
+    panel._viewOverview = () => '<div>STALE SNAPSHOT</div>';
+    panel._renderAll = () => panel._renderContent();
+    panel._scheduleStartupRefresh = () => {};
+    panel.t = (key) => key;
+    panel.shadowRoot = { getElementById: () => content, activeElement: null };
+
+    await panel._load(true, true);
+    assert.equal(panel._deferredLoadError, false,
+      "a transient failure must not become a visible error while retry is pending");
+    assert.equal(panel._loadRetryAttempt, 1);
+    assert.match(content.innerHTML, /STALE SNAPSHOT/,
+      "the last known overview remains visible during the retry");
+    assert.doesNotMatch(content.innerHTML, /role="alert"/,
+      "the error banner is withheld until automatic retries are exhausted");
+    assert.equal(typeof retryCallback, "function");
+
+    retryCallback();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls, 2);
+    assert.equal(panel._deferredLoadError, false);
+    assert.equal(panel._data.version, "recovered");
+    assert.equal(panel._loadRetryAttempt, 0);
+  } finally {
+    sandbox.window.setTimeout = originalSetTimeout;
+    sandbox.window.clearTimeout = originalClearTimeout;
+    sandbox.console = originalConsole;
+  }
+});
 
 test("parent replacement failures explain missing or ambiguous sibling capabilities", async () => {
   const panel = Object.create(SdmPanel.prototype);
@@ -836,6 +959,69 @@ test("creating a logical device restores the originating panel route and tab", (
   assert.ok(calls.some(([action]) => action === "refresh"));
 });
 
+
+test("flow completion resynchronizes HA when the SDM URL is already correct", () => {
+  const panel = Object.create(SdmPanel.prototype);
+  const listeners = new Map();
+  const timers = [];
+  const original = {
+    location: sandbox.window.location,
+    addEventListener: sandbox.window.addEventListener,
+    removeEventListener: sandbox.window.removeEventListener,
+    dispatchEvent: sandbox.window.dispatchEvent,
+    setTimeout: sandbox.window.setTimeout,
+    clearTimeout: sandbox.window.clearTimeout,
+  };
+  sandbox.window.location = {
+    pathname: "/smart-device-manager",
+    search: "",
+    hash: "",
+  };
+  sandbox.window.addEventListener = (name, callback) => {
+    const callbacks = listeners.get(name) || [];
+    callbacks.push(callback);
+    listeners.set(name, callbacks);
+  };
+  sandbox.window.removeEventListener = (name, callback) => {
+    const callbacks = (listeners.get(name) || []).filter((item) => item !== callback);
+    if (callbacks.length) listeners.set(name, callbacks);
+    else listeners.delete(name);
+  };
+  sandbox.window.dispatchEvent = (event) => {
+    for (const callback of [...(listeners.get(event.type) || [])]) callback(event);
+    return true;
+  };
+  sandbox.window.setTimeout = (callback, delay) => {
+    const timer = { callback, delay };
+    timers.push(timer);
+    return timer;
+  };
+  sandbox.window.clearTimeout = () => {};
+  let haRoute = "/lovelace/home";
+  let navigations = 0;
+  // Model Home Assistant's location-changed route listener: the URL is already
+  // correct, but its internal route still points at the default dashboard.
+  sandbox.window.addEventListener("location-changed", () => {
+    haRoute = sandbox.window.location.pathname;
+  });
+  panel._flowReturnPath = "/smart-device-manager";
+  panel._navigate = () => { navigations += 1; };
+  try {
+    panel._restoreFlowLocation();
+    assert.equal(haRoute, "/smart-device-manager",
+      "HA must reconcile its internal route with the already-correct URL");
+    assert.equal(navigations, 0,
+      "same-path recovery must not add a duplicate browser-history entry");
+    assert.ok(timers.some((timer) => timer.delay === 8000));
+  } finally {
+    sandbox.window.location = original.location;
+    sandbox.window.addEventListener = original.addEventListener;
+    sandbox.window.removeEventListener = original.removeEventListener;
+    sandbox.window.dispatchEvent = original.dispatchEvent;
+    sandbox.window.setTimeout = original.setTimeout;
+    sandbox.window.clearTimeout = original.clearTimeout;
+  }
+});
 
 test("a delayed Home Assistant route change is corrected back to SDM", () => {
   const panel = Object.create(SdmPanel.prototype);

@@ -963,6 +963,8 @@ class SdmPanel extends HTMLElement {
     this._loadInFlight = false;
     this._loadQueued = false;
     this._loadQueuedForceRefresh = false;
+    this._loadRetryTimer = null;
+    this._loadRetryAttempt = 0;
     this._migrationBadgeLoaded = false;
     this._migrationBadgeCount = 0;
     this._logbookLimit = 100;
@@ -971,6 +973,7 @@ class SdmPanel extends HTMLElement {
     this._wasPanelRouteActive = false;
     this._onLocationChanged = null;
     this._onPopState = null;
+    this._onVisibilityChange = null;
     this._startupRefreshTimer = null;
     this._configUpdateTimer = null;
     this._configEventSubscription = null;
@@ -1003,6 +1006,19 @@ class SdmPanel extends HTMLElement {
   connectedCallback() {
     this._consumeFlowErrorNotice();
     this._ensureConfigUpdateSubscription();
+    // Firefox and other browsers may suspend background-tab work. When the
+    // user returns, refresh the snapshot so a rejected/stale WebSocket request
+    // does not leave the panel stuck on its deferred-load error.
+    this._onVisibilityChange = () => {
+      if (
+        document.visibilityState === "visible"
+        && this._hass
+        && this._isPanelRouteActive()
+      ) {
+        void this._load(true, true);
+      }
+    };
+    document.addEventListener("visibilitychange", this._onVisibilityChange);
     // Home Assistant may emit location-changed before the browser location
     // has been committed. Check both immediately and on the next task so
     // route transitions are detected regardless of event ordering.
@@ -1028,9 +1044,17 @@ class SdmPanel extends HTMLElement {
   }
   disconnectedCallback() {
     this._stopConfigUpdateSubscription();
+    if (this._onVisibilityChange) {
+      document.removeEventListener("visibilitychange", this._onVisibilityChange);
+      this._onVisibilityChange = null;
+    }
     if (this._startupRefreshTimer) {
       window.clearTimeout(this._startupRefreshTimer);
       this._startupRefreshTimer = null;
+    }
+    if (this._loadRetryTimer) {
+      window.clearTimeout(this._loadRetryTimer);
+      this._loadRetryTimer = null;
     }
     if (this._onLocationChanged) {
       window.removeEventListener("location-changed", this._onLocationChanged);
@@ -1154,8 +1178,18 @@ class SdmPanel extends HTMLElement {
       window.removeEventListener("popstate", onLocationChanged);
       window.removeEventListener("pointerdown", onUserNavigation, true);
     };
-    const restore = () => {
-      if (active && currentPath() !== target) this._navigate(target);
+    const restore = (forceRouteSync = false) => {
+      if (!active) return;
+      if (currentPath() !== target) {
+        this._navigate(target);
+      } else if (forceRouteSync) {
+        // The URL can already point at SDM while HA's internal route/rendered
+        // panel is stale (for example, the default dashboard is still visible).
+        // Re-emit HA's route signal without changing history or adding an entry.
+        window.dispatchEvent(new CustomEvent("location-changed", {
+          detail: { replace: true },
+        }));
+      }
     };
     const scheduleRestore = () => {
       const timer = window.setTimeout(() => {
@@ -1192,7 +1226,7 @@ class SdmPanel extends HTMLElement {
     window.addEventListener("location-changed", onLocationChanged);
     window.addEventListener("popstate", onLocationChanged);
     window.addEventListener("pointerdown", onUserNavigation, true);
-    restore();
+    restore(true);
 
     // Keep the guard long enough to catch HA's delayed post-flow redirect,
     // but never override a subsequent navigation initiated outside SDM.
@@ -1265,14 +1299,25 @@ class SdmPanel extends HTMLElement {
 
   // ---------------------------------------------------------------- navigatie en acties
   _navigate(path) {
-    // Match Home Assistant's navigate() history contract. The frontend stores
-    // the previous route in history.state.from and uses it for Back navigation.
-    // A null state here leaves the URL changed but breaks HA's route history.
-    // Home Assistant's currentPath() uses pathname only (query/hash are
-    // route parameters, not the history predecessor identity).
-    const currentPath = window.location.pathname;
-    window.history.pushState({ from: currentPath }, "", path);
-    window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
+    // Let Home Assistant perform the navigation. Its navigate() helper keeps
+    // private route/history bookkeeping (including popstate tracking and
+    // unsaved-change guards) in sync; reproducing pushState + location-changed
+    // here updates the URL but bypasses that internal state.
+    const anchor = document.createElement("a");
+    anchor.href = path;
+    anchor.style.display = "none";
+    document.body.appendChild(anchor);
+    try {
+      anchor.dispatchEvent(new MouseEvent("click", {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        button: 0,
+        view: window,
+      }));
+    } finally {
+      anchor.remove();
+    }
   }
   _moreInfo(entityId) {
     this.dispatchEvent(new CustomEvent("hass-more-info", { bubbles: true, composed: true, detail: { entityId } }));
@@ -1280,6 +1325,10 @@ class SdmPanel extends HTMLElement {
 
   async _load(silent = false, forceRefresh = false) {
     if (!this._hass) return;
+    if (this._loadRetryTimer) {
+      window.clearTimeout(this._loadRetryTimer);
+      this._loadRetryTimer = null;
+    }
     // Every tab is backed by the same complete snapshot. Coalesce refreshes
     // and tab changes while the single full-inventory request is active.
     if (this._loadInFlight) {
@@ -1334,14 +1383,22 @@ class SdmPanel extends HTMLElement {
       this._error = false;
       this._logbookError = false;
       this._deferredLoadError = false;
+      this._loadRetryAttempt = 0;
     } catch (e) {
       fetchMs = performance.now() - fetchStarted;
       if (requestId !== this._loadRequestId) return;
-      this._deferredLoadError = true;
       this._logbookError = true;
       // Do not present an old migration count as current after a failed refresh.
       this._migrationBadgeLoaded = false;
-      if (!this._data) this._error = true;
+      const errorCode = String(e?.code || e?.message || "unknown_error");
+      if (typeof console !== "undefined" && typeof console.warn === "function") {
+        console.warn("[SDM] Overview request failed:", errorCode);
+      }
+      // Keep the last known snapshot visible while a retry is pending. The
+      // deferred error is terminal only after the automatic retry budget ends.
+      const retryScheduled = this._scheduleLoadRetry();
+      this._deferredLoadError = !retryScheduled;
+      if (!this._data) this._error = !retryScheduled;
     } finally {
       this._loadInFlight = false;
     }
@@ -1363,6 +1420,19 @@ class SdmPanel extends HTMLElement {
       this._loadQueuedForceRefresh = false;
       void this._load(queuedSilent, queuedForceRefresh);
     }
+  }
+
+  _scheduleLoadRetry() {
+    if (this._loadRetryTimer) return true;
+    if (this._loadRetryAttempt >= 3 || !this._hass) return false;
+    const delays = [500, 1500, 3000];
+    const delay = delays[this._loadRetryAttempt];
+    this._loadRetryAttempt += 1;
+    this._loadRetryTimer = window.setTimeout(() => {
+      this._loadRetryTimer = null;
+      if (this.isConnected && this._hass) void this._load(true, true);
+    }, delay);
+    return this._loadRetryTimer !== null;
   }
 
   async _refreshRecoveryHistory() {
@@ -1403,7 +1473,10 @@ class SdmPanel extends HTMLElement {
   async _refreshSoon() {
     // All data is now loaded together, so a configuration change needs one
     // complete refresh rather than the former lightweight + discovery pair.
-    await this._load(true);
+    // A post-change refresh must not be dropped when an older overview request
+    // is still in flight. Queue it so the snapshot is fetched after that request
+    // completes, even while the overview tab remains active.
+    await this._load(true, true);
   }
 
   // ---------------------------------------------------------------- dialoog: toevoegen en wijzigen

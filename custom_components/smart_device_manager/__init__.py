@@ -115,8 +115,18 @@ async def _async_options_updated(hass: HomeAssistant, entry: SDMConfigEntry) -> 
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: SDMConfigEntry) -> bool:
-    """Ruim op bij verwijderen of herladen."""
+    """Ruim platforms op; behoud het paneel tijdens een gewone reload."""
     unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    if unloaded:
+    # A config-entry reload also calls async_unload_entry. Removing the panel
+    # here creates a window where HA cannot resolve the current panel route and
+    # redirects the user to the default dashboard. Only a deliberate disable
+    # should remove it here; normal reloads (including options/update listeners
+    # and manual reloads) keep the process-wide panel registration intact.
+    if unloaded and entry.disabled_by is not None:
         async_unregister_panel(hass)
     return unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: SDMConfigEntry) -> None:
+    """Verwijder het paneel wanneer de SDM-configuratie definitief wordt verwijderd."""
+    async_unregister_panel(hass)

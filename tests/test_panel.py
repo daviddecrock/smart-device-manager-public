@@ -179,7 +179,9 @@ def test_recovery_overview_keeps_guard_for_overlapping_or_legacy_mappings() -> N
 
 
 
-async def test_panel_registered_and_removed(hass: HomeAssistant) -> None:
+async def test_panel_is_preserved_on_reload_and_removed_on_disable_or_delete(
+    hass: HomeAssistant,
+) -> None:
     hass.http = MagicMock()
     hass.http.async_register_static_paths = AsyncMock()
     hass.config.components.add("frontend")
@@ -195,13 +197,34 @@ async def test_panel_registered_and_removed(hass: HomeAssistant) -> None:
         assert kwargs["module_url"].startswith("/smart_device_manager_static/sdm-panel.js")
         assert hass.http.async_register_static_paths.await_count == 1
 
+        # A normal unload/setup cycle is exactly what an options update,
+        # scheduled reload, or manual integration reload performs.
         assert await hass.config_entries.async_unload(entry.entry_id)
-        assert remove.call_count == 1
+        assert remove.call_count == 0
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
+        assert register.await_count == 1
+        assert remove.call_count == 0
+
+        # A deliberate disable must remove the sidebar item.
+        from homeassistant.config_entries import ConfigEntryDisabler
+
+        assert await hass.config_entries.async_set_disabled_by(
+            entry.entry_id, ConfigEntryDisabler.USER
+        )
+        await hass.async_block_till_done()
+        assert remove.call_count == 1
+
+        # Re-enabling the entry registers the panel again.
+        assert await hass.config_entries.async_set_disabled_by(entry.entry_id, None)
+        await hass.async_block_till_done()
         assert register.await_count == 2
-        # statisch pad maar één keer registreren
         assert hass.http.async_register_static_paths.await_count == 1
+
+        # Permanent removal invokes async_remove_entry after unloading.
+        result = await hass.config_entries.async_remove(entry.entry_id)
+        assert result["require_restart"] is False
+        assert remove.call_count == 2
 
 
 async def test_overview_websocket(hass: HomeAssistant, hass_ws_client) -> None:

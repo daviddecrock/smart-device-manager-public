@@ -12,7 +12,7 @@ const frontendPath = path.join(
 const source = fs.readFileSync(frontendPath, "utf8");
 
 const sandbox = {
-  window: { confirm: () => true },
+  window: { confirm: () => true, setTimeout: global.setTimeout, clearTimeout: global.clearTimeout },
   HTMLElement: class HTMLElement {},
   customElements: {
     get() {
@@ -1356,7 +1356,7 @@ test("rapid duplicate replacement requests send only one preview and one apply",
   panel._showToast = () => {};
   panel._load = async () => {};
   panel._load = async () => {};
-  sandbox.window = { confirm: () => true };
+  sandbox.window = { confirm: () => true, setTimeout: global.setTimeout, clearTimeout: global.clearTimeout };
 
   let resolvePreview;
   let resolveApply;
