@@ -9,6 +9,9 @@
     "panel_custom",
     "websocket_api"
   ],
+  "categories": [
+    "hubs_protocols"
+  ],
   "codeowners": [
     "@daviddecrock"
   ],
@@ -20,8 +23,5 @@
   "issue_tracker": "https://github.com/daviddecrock/smart-device-manager-public/issues",
   "requirements": [],
   "single_config_entry": true,
-  "version": "0.13.0",
-  "categories": [
-    "device"
-  ]
+  "version": "0.13.0"
 }
