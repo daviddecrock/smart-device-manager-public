@@ -9,6 +9,39 @@ from custom_components.smart_device_manager import api_yaml_migration as yaml_ap
 from custom_components.smart_device_manager import api_replacement as replacement_api
 
 
+def test_preexisting_reference_scan_batches_paths_and_keeps_safe_file_checks(
+    tmp_path, monkeypatch
+):
+    first = tmp_path / "first.yaml"
+    second = tmp_path / "second.yaml"
+    first.write_text("entity_id: light.first\n", encoding="utf-8")
+    second.write_text("entity_id: light.second\n", encoding="utf-8")
+    monkeypatch.setattr(
+        yaml_api,
+        "_preexisting_sdm_reference_manifest",
+        lambda _text, references: references,
+    )
+
+    count, complete = yaml_api._scan_preexisting_sdm_references(
+        str(tmp_path),
+        {
+            "first.yaml": [{"id": "first"}],
+            "second.yaml": [{"id": "second"}, {"id": "third"}],
+        },
+    )
+
+    assert count == 3
+    assert complete is True
+
+    count, complete = yaml_api._scan_preexisting_sdm_references(
+        str(tmp_path),
+        {"missing.yaml": [{"id": "missing"}]},
+    )
+
+    assert count == 0
+    assert complete is False
+
+
 def test_only_per_device_migration_execution_is_registered(hass, monkeypatch) -> None:
     """The legacy global apply route must not bypass device-level transactions."""
     registered: list[str] = []
@@ -28,6 +61,7 @@ def test_only_per_device_migration_execution_is_registered(hass, monkeypatch) ->
     assert "ws_manual_reference_ignore" in registered
     assert registered.count("ws_recovery_delete") == 1
     assert "ws_yaml_migration_apply" not in registered
+    assert "ws_yaml_migration_rollback_source_status" in registered
 
 
 
@@ -704,7 +738,10 @@ async def test_capability_only_migration_plan_scopes_to_one_function(hass, monke
             "scan_errors": 0,
         }
 
-    async def fake_dashboard_preflight(_hass, _inventory, _devices, *, logical_device_ids):
+    async def fake_dashboard_preflight(
+        _hass, _inventory, _devices, *, logical_device_ids,
+        inventory_is_fresh=False,
+    ):
         captured["dashboard_ids"] = set(logical_device_ids)
         return {
             "scan_status": "complete",
@@ -861,12 +898,14 @@ async def test_yaml_migration_holds_shared_lock_from_scan_through_apply(
     storage = entry.runtime_data.storage
     observed = {}
 
-    async def fake_overview(_hass, _entry):
+    async def fake_overview(_hass, _entry, **_kwargs):
         observed["scan_locked"] = storage.migration_lock.locked()
+        observed["refresh_dashboard_yaml"] = _kwargs.get("refresh_dashboard_yaml")
         return {}
 
     async def fake_plan(*_args, **kwargs):
         observed["capability_only"] = kwargs.get("capability_only", False)
+        observed["dashboard_inventory_is_fresh"] = kwargs.get("dashboard_inventory_is_fresh")
         return (
             {
                 "status": "ready_for_review",
@@ -905,7 +944,11 @@ async def test_yaml_migration_holds_shared_lock_from_scan_through_apply(
 
     assert result["success"] is True
     assert observed == {
-        "scan_locked": True, "apply_locked": True, "capability_only": True,
+        "scan_locked": True,
+        "apply_locked": True,
+        "capability_only": True,
+        "refresh_dashboard_yaml": True,
+        "dashboard_inventory_is_fresh": True,
     }
 
 
@@ -917,10 +960,10 @@ async def test_apply_rejects_unresolved_legacy_device_references(
     await _setup(hass, [])
     applied = False
 
-    async def fake_overview(_hass, _entry):
+    async def fake_overview(_hass, _entry, **_kwargs):
         return {}
 
-    async def fake_plan(*_args):
+    async def fake_plan(*_args, **_kwargs):
         return ({
             "status": "review_required",
             "ready": 1,
@@ -1087,10 +1130,10 @@ async def test_yaml_migration_apply_rejects_unsafe_device_plan(
     plan.update(unsafe_change)
     applied = False
 
-    async def fake_overview(_hass, _entry):
+    async def fake_overview(_hass, _entry, **_kwargs):
         return {}
 
-    async def fake_plan(*_args):
+    async def fake_plan(*_args, **_kwargs):
         return plan, []
 
     async def fake_apply(*_args, **_kwargs):
@@ -1188,7 +1231,8 @@ async def test_parent_migration_plan_includes_all_capability_sources(hass, monke
     captured = {}
 
     async def fake_dashboard_preflight(
-        _hass, _inventory, logical_devices, *, logical_device_ids
+        _hass, _inventory, logical_devices, *, logical_device_ids,
+        inventory_is_fresh=False,
     ):
         captured["dashboard_ids"] = set(logical_device_ids)
         return {
@@ -1841,7 +1885,7 @@ async def test_physical_device_migration_collects_only_exact_device_sources_acro
 
     async def fake_dashboard_preflight(
         _hass, _inventory, logical_devices, *, logical_device_ids,
-        physical_device_id=None,
+        physical_device_id=None, inventory_is_fresh=False,
     ):
         captured["dashboard_ids"] = set(logical_device_ids)
         captured["physical_device_id"] = physical_device_id
@@ -2070,13 +2114,13 @@ async def test_physical_device_apply_uses_shared_migration_lock_and_selector(
     storage = entry.runtime_data.storage
     observed = {}
 
-    async def fake_overview(_hass, _entry):
+    async def fake_overview(_hass, _entry, **_kwargs):
         observed["scan_locked"] = storage.migration_lock.locked()
         return {}
 
     async def fake_plan(
         _hass, _overview, logical_id, skip_dynamic_reference_ids=None,
-        *, physical_device_id=None,
+        *, physical_device_id=None, dashboard_inventory_is_fresh=False,
     ):
         observed["logical_id"] = logical_id
         observed["physical_device_id"] = physical_device_id
@@ -2412,3 +2456,30 @@ def test_device_id_action_recognizes_existing_sdm_device_targets_without_remigra
     assert [item["restore_device_id"] for item in preexisting] == [
         "physical-1", "physical-2"
     ]
+
+
+
+@pytest.mark.parametrize(
+    ("mappings", "inventory", "expected"),
+    [
+        (
+            [{"sdm_entity_id": "light.sdm_test", "original_entity_id": "light.test"}],
+            {"light.sdm_test": {"status": "available", "entity_id": "light.test"}},
+            "unchanged",
+        ),
+        (
+            [{"sdm_entity_id": "light.sdm_test", "original_entity_id": "light.test"}],
+            {"light.sdm_test": {"status": "available", "entity_id": "light.replacement"}},
+            "changed",
+        ),
+        (
+            [{"sdm_entity_id": "light.sdm_test", "original_entity_id": "light.test"}],
+            {"light.sdm_test": {"status": "source_unknown"}},
+            "unknown",
+        ),
+        ([], {}, "unknown"),
+    ],
+)
+def test_rollback_source_change_status(mappings, inventory, expected):
+    """Only a complete live match to the original source suppresses the mode choice."""
+    assert yaml_api._rollback_source_change_status(mappings, inventory) == expected
