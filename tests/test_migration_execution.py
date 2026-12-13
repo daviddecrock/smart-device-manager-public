@@ -663,6 +663,21 @@ def test_rejects_overlapping_or_stale_source_spans(tmp_path):
         prepare_yaml_file_changes(tmp_path, [item, overlap])
 
 
+def test_revalidates_reference_when_file_changes_after_inventory(tmp_path):
+    original = "entity_id: light.old_lamp\n"
+    path = tmp_path / "automations.yaml"
+    path.write_text(original, encoding="utf-8")
+    item = _plan_item(
+        "automations.yaml", original, "light.old_lamp", "light.sdm_lamp"
+    )
+
+    # Simulate a user edit after the inventory was built but before apply.
+    path.write_text("entity_id: light.new_lamp\n", encoding="utf-8")
+
+    with pytest.raises(MigrationFileError, match="stale_or_overlapping_source_span"):
+        prepare_yaml_file_changes(tmp_path, [item])
+
+
 async def test_preexisting_sdm_device_reference_is_saved_for_rollback_choice(hass):
     from pathlib import Path
 
