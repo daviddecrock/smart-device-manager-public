@@ -4,7 +4,7 @@ from __future__ import annotations
 
 DOMAIN = "smart_device_manager"
 NAME = "Smart Device Manager"
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 
 # Bump together with the frontend constant when WebSocket payload/command
 # contracts change incompatibly. Older in-memory Python handlers omit this.
