@@ -314,6 +314,7 @@ const I18N = {
     f_source_primary: "Hoofdbron",
     f_source_fallback: "Extra knopbron (optioneel)",
     f_event_map: "Vertaling van acties (optioneel)",
+    f_energy_history_sources: "Extra cumulatieve energiesensor per energiemeter (optioneel)",
     h_event_map: "Een regel per actie, bijvoorbeeld: toggle=druk. Zo blijven je automatiseringen werken als je een knop van een ander merk gebruikt.",
     e_required: "Vul een naam in.",
     e_own_entity: "Kies een entiteit van een ander apparaat, niet van Smart Device Manager zelf.",
@@ -650,6 +651,7 @@ const I18N = {
     f_source_primary: "Primary source",
     f_source_fallback: "Additional button source (optional)",
     f_event_map: "Action translation (optional)",
+    f_energy_history_sources: "Additional cumulative energy history sensor per energy meter (optional)",
     h_event_map: "One line per action, for example: toggle=press. This keeps your automations working if you use a button from another brand.",
     e_required: "Enter a name.",
     e_own_entity: "Pick an entity from another device, not from Smart Device Manager itself.",
@@ -4113,13 +4115,25 @@ class SdmPanel extends HTMLElement {
         return;
       }
       const recordedRollbackMode = transaction.rollback_verification?.mode;
-      const rollbackMode = preserveArtifacts
-        ? "full"
-        : recordedRollbackMode === "keep_current_source"
-          ? "keep-current-source"
-          : recordedRollbackMode === "full"
-            ? "full"
-            : await this._askRollbackMode();
+      let rollbackMode;
+      if (preserveArtifacts || recordedRollbackMode === "full") {
+        rollbackMode = "full";
+      } else if (recordedRollbackMode === "keep_current_source") {
+        rollbackMode = "keep-current-source";
+      } else {
+        // Offer the two-mode choice only when the live physical source differs
+        // from the original source recorded by this migration transaction.
+        const sourceStatus = await this._hass.callWS({
+          type: "smart_device_manager/yaml_migration_rollback_source_status",
+          transaction_id: transactionId,
+        });
+        if (sourceStatus?.success !== true) {
+          throw new Error("rollback_source_status_not_verified");
+        }
+        rollbackMode = sourceStatus.source_change_status === "unchanged"
+          ? "full"
+          : await this._askRollbackMode();
+      }
       if (rollbackMode === null) return false;
       const keepCurrentSource = rollbackMode === "keep-current-source";
       const files = (transaction.scope || []).map((path) => `• ${path}`);

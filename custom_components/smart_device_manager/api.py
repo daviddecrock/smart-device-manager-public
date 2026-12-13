@@ -47,6 +47,7 @@ from .api_yaml_migration import (
     ws_yaml_migration_preview_device,
     ws_yaml_migration_rollback,
     ws_yaml_migration_rollback_current_source_preview,
+    ws_yaml_migration_rollback_source_status,
     ws_yaml_migration_rollback_preview,
 )
 from .core.group_migration import build_ui_group_migration_plan_for_sources
@@ -101,6 +102,7 @@ def async_register_api(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_yaml_migration_create_partial_device)
     websocket_api.async_register_command(hass, ws_yaml_migration_rollback)
     websocket_api.async_register_command(hass, ws_yaml_migration_rollback_current_source_preview)
+    websocket_api.async_register_command(hass, ws_yaml_migration_rollback_source_status)
     websocket_api.async_register_command(hass, ws_yaml_migration_rollback_preview)
     websocket_api.async_register_command(hass, ws_recovery_delete)
 

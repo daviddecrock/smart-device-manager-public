@@ -1,6 +1,8 @@
 """Tests for conservative Lovelace dashboard migration planning."""
 
+from custom_components.smart_device_manager.core import dashboard_migration
 from custom_components.smart_device_manager.core.dashboard_migration import (
+    async_prepare_dashboard_storage_changes,
     build_dashboard_config_migration,
 )
 
@@ -16,6 +18,50 @@ def _reference(entity_id, location, **extra):
         "view_title": "Rolluiken",
         **extra,
     }
+
+
+async def test_fresh_dashboard_inventory_is_reused_without_a_second_scan(
+    hass, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from homeassistant.components.lovelace.const import LOVELACE_DATA
+    from custom_components.smart_device_manager import dashboards
+
+    hass.data[LOVELACE_DATA] = SimpleNamespace(dashboards={})
+
+    async def unexpected_rescan(_hass):
+        raise AssertionError("fresh request-local dashboard inventory was rescanned")
+
+    monkeypatch.setattr(
+        dashboards,
+        "async_discover_dashboard_entity_references",
+        unexpected_rescan,
+    )
+    result = await async_prepare_dashboard_storage_changes(
+        hass,
+        {
+            "scan_status": "complete",
+            "references": [],
+            "dynamic_references": [],
+            "skipped": [],
+        },
+        [{
+            "id": "logical-cover",
+            "entity_id": "cover.sdm_cover",
+            "sources": [{
+                "kind": "entity",
+                "id": "cover.physical",
+                "ignored": False,
+            }],
+        }],
+        logical_device_ids={"logical-cover"},
+        inventory_is_fresh=True,
+    )
+
+    assert result["scan_status"] == "complete"
+    assert result["status"] == "nothing_to_migrate"
+    assert result["items"] == []
 
 
 def test_rewrites_only_exact_supported_entity_fields():
@@ -1253,7 +1299,6 @@ async def test_partial_dashboard_scan_keeps_verified_dashboard_references_select
     from homeassistant.components.lovelace.const import LOVELACE_DATA
 
     from custom_components.smart_device_manager import dashboards
-    from custom_components.smart_device_manager.core import dashboard_migration
 
     config = {
         "views": [{

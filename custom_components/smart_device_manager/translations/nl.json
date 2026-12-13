@@ -67,10 +67,12 @@
           "data": {
             "source_primary": "Hoofdbron",
             "source_fallback": "Extra knopbron (optioneel)",
-            "event_map": "Vertaling van acties (optioneel)"
+            "event_map": "Vertaling van acties (optioneel)",
+            "create_energy_history": "Extra cumulatieve energiesensor aanmaken (optioneel)"
           },
           "data_description": {
-            "event_map": "Een regel per actie, bijvoorbeeld: toggle=druk of 1_single=knop1_enkel. Zo blijven je automatiseringen werken als je een knop van een ander merk gebruikt."
+            "event_map": "Een regel per actie, bijvoorbeeld: toggle=druk of 1_single=knop1_enkel. Zo blijven je automatiseringen werken als je een knop van een ander merk gebruikt.",
+            "create_energy_history": "Maakt naast de gewone SDM-energiesensor een aparte sensor Energie cumulatief. Die start op de huidige meterstand en telt verder. Bij een latere metervervanging blijft het opgebouwde totaal behouden."
           }
         },
         "reconfigure": {
@@ -80,10 +82,12 @@
             "name": "Naam",
             "source_primary": "Hoofdbron",
             "source_fallback": "Reservebron (optioneel)",
-            "event_map": "Vertaling van acties (optioneel)"
+            "event_map": "Vertaling van acties (optioneel)",
+            "create_energy_history": "Extra cumulatieve energiesensor aanmaken (optioneel)"
           },
           "data_description": {
-            "event_map": "Een regel per actie, bijvoorbeeld: toggle=druk of 1_single=knop1_enkel. Zo blijven je automatiseringen werken als je een knop van een ander merk gebruikt."
+            "event_map": "Een regel per actie, bijvoorbeeld: toggle=druk of 1_single=knop1_enkel. Zo blijven je automatiseringen werken als je een knop van een ander merk gebruikt.",
+            "create_energy_history": "Maakt naast de gewone SDM-energiesensor een aparte sensor Energie cumulatief. Die start op de huidige meterstand en telt verder. Bij een latere metervervanging blijft het opgebouwde totaal behouden."
           }
         },
         "manual": {
@@ -105,7 +109,13 @@
           "title": "Gevonden functies controleren",
           "description": "Controleer de door SDM herkende functies. Geef het logische apparaat eventueel een andere naam en bevestig om alle gevonden functies samen aan te maken.",
           "data": {
-            "name": "Naam van het logische apparaat"
+            "name": "Naam van het logische apparaat",
+            "energy_history_sources": "Extra cumulatieve energiesensor per energiemeter (optioneel)",
+            "f_energy_history_sources": "Extra cumulatieve energiesensor per energiemeter (optioneel)"
+          },
+          "data_description": {
+            "energy_history_sources": "Selecteer alleen de meters waarvoor je de extra sensor wilt. Laat dit leeg om uitsluitend de gewone SDM-sensoren aan te maken. De extra sensor heet Energie cumulatief en behoudt zijn totaal bij latere metervervanging.",
+            "f_energy_history_sources": "Selecteer alleen de meters waarvoor je de extra sensor wilt. Laat dit leeg om alleen de gewone SDM-sensoren aan te maken. De extra sensor heet Energie cumulatief en behoudt de tellerstand wanneer de fysieke meter wordt vervangen."
           }
         }
       },
@@ -115,7 +125,8 @@
         "same_device": "De twee knopbronnen moeten op verschillende fysieke apparaten zitten.",
         "bad_event_map": "Gebruik per regel precies één gelijkheidsteken, bijvoorbeeld bron=logisch.",
         "unknown_action": "Een actie links van het gelijkheidsteken komt niet voor bij de gekozen knop(pen).",
-        "required": "Vul een naam in."
+        "required": "Vul een naam in.",
+        "energy_history_not_supported": "Deze bron is geen geschikte cumulatieve energiemeter. Kies een meter met apparaatklasse energie, een totale teller en eenheid Wh, kWh of MWh."
       },
       "abort": {
         "reconfigure_successful": "Koppeling aangepast.",
@@ -131,7 +142,8 @@
         "device_create_failed": "SDM kon de functies niet opslaan. Er is niets aangemaakt.",
         "device_created": "Het fysieke apparaat en de gevonden functies zijn als logisch SDM-apparaat aangemaakt.",
         "device_inventory_changed": "De entiteiten van dit apparaat zijn gewijzigd sinds de controle. Start het toevoegen opnieuw om de actuele functies te bekijken. Er is niets aangemaakt.",
-        "device_split_across_groups": "De functies van dit fysieke apparaat zijn al verdeeld over meerdere logische SDM-apparaten. SDM voegt ze niet automatisch samen en heeft niets gewijzigd."
+        "device_split_across_groups": "De functies van dit fysieke apparaat zijn al verdeeld over meerdere logische SDM-apparaten. SDM voegt ze niet automatisch samen en heeft niets gewijzigd.",
+        "energy_history_source_changed": "Een geselecteerde energiemeter is intussen gewijzigd of voldoet niet meer aan de voorwaarden. Controleer het apparaat opnieuw; er is niets aangemaakt."
       }
     }
   },

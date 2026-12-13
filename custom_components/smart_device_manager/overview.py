@@ -115,6 +115,8 @@ async def _load_discovery_and_dashboards(
     yaml_include_graph: dict[str, Any],
     yaml_directory_scan: dict[str, Any],
     wanted_entity_ids: set[str],
+    *,
+    refresh_dashboard_yaml: bool = False,
 ) -> tuple[
     tuple[dict[str, Any], dict[str, Any], dict[str, float]],
     tuple[tuple[dict[str, list[dict[str, Any]]], dict[str, Any], dict[str, Any]], float],
@@ -124,7 +126,13 @@ async def _load_discovery_and_dashboards(
         _timed_overview_call(
             _load_yaml_discovery(hass, yaml_include_graph, yaml_directory_scan)
         ),
-        _timed_overview_call(async_inventory_dashboards(hass, wanted_entity_ids)),
+        _timed_overview_call(
+            async_inventory_dashboards(
+                hass, wanted_entity_ids, refresh_yaml=True
+            )
+            if refresh_dashboard_yaml
+            else async_inventory_dashboards(hass, wanted_entity_ids)
+        ),
     )
     return yaml_result[0], dashboard_result
 
@@ -1294,6 +1302,7 @@ async def async_build_overview(
     include_discovery: bool = True,
     include_logical_details: bool = False,
     include_logbook: bool = True,
+    refresh_dashboard_yaml: bool = False,
 ) -> dict[str, Any]:
     """Build the panel overview; expensive configuration discovery is optional."""
     total_started = time.perf_counter()
@@ -1445,7 +1454,11 @@ async def async_build_overview(
         # sequentieel omdat ze dezelfde request-lokale AST-cache delen.
         (yaml_entity_references, blueprint_references, yaml_timings), dashboard_result = (
             await _load_discovery_and_dashboards(
-                hass, yaml_include_graph, yaml_directory_scan, wanted
+                hass,
+                yaml_include_graph,
+                yaml_directory_scan,
+                wanted,
+                refresh_dashboard_yaml=refresh_dashboard_yaml,
             )
         )
         dashboard_inventory_result, dashboard_inventory_ms = dashboard_result

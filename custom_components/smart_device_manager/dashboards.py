@@ -448,7 +448,10 @@ def _empty_dashboard_discovery(*, unavailable: bool = False) -> dict[str, Any]:
 
 
 async def async_inventory_dashboards(
-    hass: HomeAssistant, entity_ids: set[str]
+    hass: HomeAssistant,
+    entity_ids: set[str],
+    *,
+    refresh_yaml: bool = False,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any], dict[str, Any]]:
     """Laad elk dashboard één keer en maak beide overzichten in één traversal."""
     hits: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -468,6 +471,8 @@ async def async_inventory_dashboards(
         mode = getattr(dashboard, "mode", "storage")
         entry = {"url_path": url_path, "title": title, "mode": mode}
         try:
+            if refresh_yaml and mode == "yaml":
+                await dashboard.async_load(True)
             config = await dashboard.async_load(False)
         except ConfigNotFound:
             if mode == "storage" and not hass.config.recovery_mode:

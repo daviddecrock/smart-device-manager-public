@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.14.0
+- Optionele cumulatieve energiesensor per energiemeter: bewaart een eigen cumulatieve teller over fysieke bronwissels, met persistente baseline en veiligheidsbevriezing bij onverwachte tellerreset. De bestaande reguliere energiesensor blijft ongewijzigd.
+- Bestaande energiegeschiedenis kan later expliciet worden ingeschakeld vanuit de broninstellingen; ongeldige of verouderde selecties worden gevalideerd.
+- Verbeteringen aan migratie- en rollbackafhandeling voor vervangende fysieke bronnen, met behoud van de stabiele SDM-identiteit en expliciete controle van compatibiliteit.
+- Betrouwbaardere migratie van YAML- en dashboardverwijzingen, plus uitgebreidere regressietests voor dashboardmigratie, rollback en identiteitsbehoud.
+- Beheerpaneelverbeteringen voor vertalingen, vernieuwen en herstel van de weergave na navigatie of hervatten.
+
 ## 0.13.0
 - Eén stabiele logische ouder kan meerdere afzonderlijke capability-entiteiten beheren. Het vervangen van een fysiek apparaat koppelt alle passende functies van die ouder samen. Ontbrekende functies worden in één overzicht gebundeld: de gebruiker kan ze bewaren als onbeschikbare, later opnieuw koppelbare SDM-entiteiten met dezelfde entity-ID, of verwijderen. Dubbelzinnige koppelingen blokkeren de volledige wijziging.
 - Capability discovery en reconciliation: SDM volgt de actuele mogelijkheden van fysieke bronnen en vraagt expliciete beoordeling bij toegevoegde of verdwenen functies. Tijdelijke onbeschikbaarheid of onvolledige metadata leidt niet tot automatische verwijdering.

@@ -67,9 +67,11 @@
           "data": {
             "source_primary": "Primary source",
             "source_fallback": "Additional button source (optional)",
-            "event_map": "Action translation (optional)"
+            "event_map": "Action translation (optional)",
+            "create_energy_history": "Create an additional cumulative energy sensor (optional)"
           },
           "data_description": {
+            "create_energy_history": "Creates a separate sensor named Energy cumulative alongside the regular SDM energy sensor. It starts at the current meter reading and continues counting. The accumulated total is preserved when the physical meter is replaced.",
             "event_map": "One line per action, for example: toggle=press or 1_single=button1_single. This keeps your automations working if you use a button from another brand."
           }
         },
@@ -80,10 +82,12 @@
             "name": "Name",
             "source_primary": "Primary source",
             "source_fallback": "Fallback source (optional)",
-            "event_map": "Action translation (optional)"
+            "event_map": "Action translation (optional)",
+            "create_energy_history": "Create an additional cumulative energy sensor (optional)"
           },
           "data_description": {
-            "event_map": "One line per action, for example: toggle=press or 1_single=button1_single. This keeps your automations working if you use a button from another brand."
+            "event_map": "One line per action, for example: toggle=press or 1_single=button1_single. This keeps your automations working if you use a button from another brand.",
+            "create_energy_history": "Creates a separate sensor named Energy cumulative alongside the regular SDM energy sensor. It starts at the current meter reading and continues counting. The accumulated total is preserved when the physical meter is replaced."
           }
         },
         "manual": {
@@ -105,7 +109,13 @@
           "title": "Review discovered capabilities",
           "description": "Review the capabilities discovered by SDM. Optionally change the logical device name, then confirm to create all discovered capabilities together.",
           "data": {
-            "name": "Logical device name"
+            "name": "Logical device name",
+            "energy_history_sources": "Additional cumulative energy sensor per meter (optional)",
+            "f_energy_history_sources": "Additional cumulative energy sensor per meter (optional)"
+          },
+          "data_description": {
+            "energy_history_sources": "Select only the meters for which you want the additional sensor. Leave this empty to create only the regular SDM sensors. The additional sensor is named Energy cumulative and preserves its total when the physical meter is replaced.",
+            "f_energy_history_sources": "Select only the meters for which you want the additional sensor. Leave this empty to create only the regular SDM sensors. The additional sensor is named Energy cumulative and preserves its total when the physical meter is replaced."
           }
         }
       },
@@ -115,7 +125,8 @@
         "same_device": "The two button sources must belong to different physical devices.",
         "bad_event_map": "Use exactly one equals sign per line, for example source=logical.",
         "unknown_action": "An action left of the equals sign does not exist on the selected button(s).",
-        "required": "Enter a name."
+        "required": "Enter a name.",
+        "energy_history_not_supported": "This source is not a supported cumulative energy meter. Choose a meter with energy device class, a total state class and Wh, kWh or MWh units."
       },
       "abort": {
         "reconfigure_successful": "Source updated.",
@@ -131,7 +142,8 @@
         "device_create_failed": "SDM could not save the capabilities. Nothing was created.",
         "device_created": "The physical device and its discovered capabilities were added as a logical SDM device.",
         "device_inventory_changed": "The entities on this device changed after review. Restart the setup to review the current capabilities. Nothing was created.",
-        "device_split_across_groups": "The capabilities of this physical device are already split across multiple logical SDM devices. SDM will not merge them automatically and made no changes."
+        "device_split_across_groups": "The capabilities of this physical device are already split across multiple logical SDM devices. SDM will not merge them automatically and made no changes.",
+        "energy_history_source_changed": "A selected energy meter changed or no longer meets the requirements. Review the device again; nothing was created."
       }
     }
   },

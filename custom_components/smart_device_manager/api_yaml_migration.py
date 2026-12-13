@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import time
 
 from types import MappingProxyType
 from typing import Any
@@ -47,6 +49,8 @@ from .core.migration_execution import (
     async_preview_current_source_rollback,
 )
 from .overview import async_build_overview
+
+_LOGGER = logging.getLogger(__name__)
 
 
 
@@ -100,6 +104,98 @@ async def _build_rollback_current_source_inventory(
         }
     return inventory
 
+
+def _rollback_source_change_status(
+    mappings: Any, inventory: dict[str, dict[str, Any]]
+) -> str:
+    """Return unchanged only when every mapped SDM entity resolves to its original source."""
+    if not isinstance(mappings, list) or not mappings:
+        return "unknown"
+    checked = 0
+    for mapping in mappings:
+        if not isinstance(mapping, dict):
+            return "unknown"
+        logical_entity_id = mapping.get("sdm_entity_id")
+        original_entity_id = mapping.get("original_entity_id")
+        if not isinstance(logical_entity_id, str) or not logical_entity_id:
+            return "unknown"
+        if not isinstance(original_entity_id, str) or not original_entity_id:
+            return "unknown"
+        current = inventory.get(logical_entity_id)
+        if not isinstance(current, dict) or current.get("status") != "available":
+            return "unknown"
+        current_entity_id = current.get("entity_id")
+        if not isinstance(current_entity_id, str) or not current_entity_id:
+            return "unknown"
+        checked += 1
+        if current_entity_id != original_entity_id:
+            return "changed"
+    return "unchanged" if checked == len(mappings) else "unknown"
+
+
+@websocket_api.websocket_command(
+    {
+        "type": f"{DOMAIN}/yaml_migration_rollback_source_status",
+        vol.Required("transaction_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_yaml_migration_rollback_source_status(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Determine whether a rollback transaction's physical source actually changed."""
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if entry.state is not ConfigEntryState.LOADED:
+            continue
+        transaction = entry.runtime_data.storage.get_recovery_transaction(
+            msg["transaction_id"]
+        )
+        if transaction is None:
+            await async_send_translated_error(
+                hass, connection, msg["id"], "migration_rollback_failed",
+                "transaction_not_found",
+            )
+            return
+        inventory = await _build_rollback_current_source_inventory(hass, entry)
+        # A logical device can expose several SDM entities (for example light
+        # and switch). They share the same logical device and physical source;
+        # make the primary-source inventory addressable by every SDM entity ID.
+        registry = er.async_get(hass)
+        primary_devices = {
+            primary_entry.device_id: source
+            for source in inventory
+            if (primary_entry := registry.async_get(source)) is not None
+            and primary_entry.device_id
+        }
+        for entity_entry in registry.entities.values():
+            if (
+                entity_entry.platform == DOMAIN
+                and entity_entry.config_entry_id == entry.entry_id
+                and entity_entry.entity_id not in inventory
+                and entity_entry.device_id in primary_devices
+            ):
+                inventory[entity_entry.entity_id] = inventory[
+                    primary_devices[entity_entry.device_id]
+                ]
+        status = _rollback_source_change_status(
+            transaction.get("mappings"), inventory
+        )
+        connection.send_result(
+            msg["id"],
+            {
+                "success": True,
+                "transaction_id": msg["transaction_id"],
+                "source_change_status": status,
+            },
+        )
+        return
+
+    await async_send_translated_error(
+        hass, connection, msg["id"], "not_loaded", "Smart Device Manager is niet geladen"
+    )
 
 
 @websocket_api.websocket_command(
@@ -622,6 +718,32 @@ def _device_id_migration_items(
     return items, remaining, pending, preexisting_sdm_references
 
 
+def _scan_preexisting_sdm_references(
+    config_dir: str,
+    references_by_path: dict[str, list[dict[str, Any]]],
+) -> tuple[int, bool]:
+    """Scan all affected YAML files in one executor job using safe snapshots."""
+    started = time.perf_counter()
+    count = 0
+    complete = True
+    for path, references in references_by_path.items():
+        try:
+            content, _mode = _read_safe_snapshot(config_dir, path)
+            original_text = content.decode("utf-8")
+            count += len(
+                _preexisting_sdm_reference_manifest(original_text, references)
+            )
+        except (MigrationFileError, OSError, UnicodeDecodeError):
+            complete = False
+    _LOGGER.info(
+        "SDM preexisting-reference safe file scan: files=%s elapsed_ms=%s complete=%s",
+        len(references_by_path),
+        round((time.perf_counter() - started) * 1000, 1),
+        complete,
+    )
+    return count, complete
+
+
 async def _async_device_migration_plan(
     hass: HomeAssistant,
     overview: dict[str, Any],
@@ -634,6 +756,7 @@ async def _async_device_migration_plan(
     partial_origin_parent_id: str | None = None,
     partial_origin_source_id: str | None = None,
     partial_source_entity_id: str | None = None,
+    dashboard_inventory_is_fresh: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Combine YAML and dashboard preflight for one logical capability or device."""
     logical_devices = overview.get("logical_devices", [])
@@ -756,6 +879,7 @@ async def _async_device_migration_plan(
             overview.get("dashboard_entity_references", {}),
             logical_devices,
             logical_device_ids=capability_ids,
+            inventory_is_fresh=dashboard_inventory_is_fresh,
             **({"physical_device_id": physical_device_id} if physical_device_id is not None else {}),
             **(
                 {"ignore_logical_device_ids": {partial_origin_source_id}}
@@ -898,8 +1022,6 @@ async def _async_device_migration_plan(
     else:
         plan["status"] = "ready_for_review" if plan["ready"] else "nothing_to_migrate"
 
-    preexisting_count = 0
-    preexisting_scan_complete = True
     ready_by_path: dict[str, list[dict[str, Any]]] = {}
     for reference in plan.get("items", []):
         if (
@@ -908,17 +1030,17 @@ async def _async_device_migration_plan(
             and isinstance(reference.get("path"), str)
         ):
             ready_by_path.setdefault(reference["path"], []).append(reference)
-    for path, references in ready_by_path.items():
-        try:
-            content, _mode = await async_add_executor_job_and_wait(
-                hass, _read_safe_snapshot, hass.config.config_dir, path
+    if ready_by_path:
+        preexisting_count, preexisting_scan_complete = (
+            await async_add_executor_job_and_wait(
+                hass,
+                _scan_preexisting_sdm_references,
+                hass.config.config_dir,
+                ready_by_path,
             )
-            original_text = content.decode("utf-8")
-            preexisting_count += len(
-                _preexisting_sdm_reference_manifest(original_text, references)
-            )
-        except (MigrationFileError, OSError, UnicodeDecodeError):
-            preexisting_scan_complete = False
+        )
+    else:
+        preexisting_count, preexisting_scan_complete = 0, True
     plan["preexisting_sdm_reference_count"] = (
         preexisting_count + len(preexisting_sdm_device_references)
     )
@@ -1017,7 +1139,11 @@ async def ws_yaml_migration_apply_device(
             # through the final file writes. A device cannot become ignored
             # between preflight and migration execution.
             async with storage.migration_lock:
-                overview = await async_build_overview(hass, entry)
+                overview_started = time.perf_counter()
+                overview = await async_build_overview(
+                    hass, entry, refresh_dashboard_yaml=True
+                )
+                overview_ms = round((time.perf_counter() - overview_started) * 1000, 1)
                 logical_id = msg.get("logical_id")
                 physical_device_id = msg.get("physical_device_id")
                 if bool(logical_id) == bool(physical_device_id):
@@ -1035,11 +1161,13 @@ async def ws_yaml_migration_apply_device(
                         raise MigrationFileError("partial_migration_device_required")
                     partial_origin_parent_id = subentry.data.get(CONF_LOGICAL_DEVICE_ORIGIN_ID)
                     partial_origin_source_id = subentry.data.get(CONF_LOGICAL_DEVICE_ORIGIN_SOURCE_ID)
+                plan_started = time.perf_counter()
                 plan, dashboard_changes = await _async_device_migration_plan(
                     hass,
                     overview,
                     logical_id,
                     [],
+                    dashboard_inventory_is_fresh=True,
                     **(
                         {"physical_device_id": physical_device_id}
                         if physical_device_id is not None else {}
@@ -1055,6 +1183,8 @@ async def ws_yaml_migration_apply_device(
                         if partial_migration else {}
                     ),
                 )
+                plan_ms = round((time.perf_counter() - plan_started) * 1000, 1)
+                selection_started = time.perf_counter()
                 try:
                     plan = select_yaml_migration_references(
                         plan,
@@ -1063,6 +1193,9 @@ async def ws_yaml_migration_apply_device(
                     )
                 except ValueError as err:
                     raise MigrationFileError(str(err)) from err
+                selection_ms = round(
+                    (time.perf_counter() - selection_started) * 1000, 1
+                )
                 # Every safe reference in the selected migration scope is
                 # included. No per-reference selection or partial write is allowed.
                 if partial_migration:
@@ -1099,6 +1232,7 @@ async def ws_yaml_migration_apply_device(
                     )
                 ):
                     raise MigrationFileError("migration_plan_not_fully_safe")
+                execution_started = time.perf_counter()
                 transaction = await _async_apply_yaml_migration_locked(
                     hass,
                     storage,
@@ -1109,6 +1243,20 @@ async def ws_yaml_migration_apply_device(
                         item for item in plan.get("group_migration", {}).get("items", [])
                         if item.get("status") == "ready"
                     ],
+                )
+                execution_ms = round((time.perf_counter() - execution_started) * 1000, 1)
+                _LOGGER.info(
+                    "SDM device migration phase timings: %s",
+                    {
+                        "overview_and_fresh_inventory_ms": overview_ms,
+                        "migration_plan_ms": plan_ms,
+                        "reference_selection_ms": selection_ms,
+                        "transaction_execution_ms": execution_ms,
+                        "total_ms": round(
+                            overview_ms + plan_ms + selection_ms + execution_ms, 1
+                        ),
+                        "dashboard_inventory_reused": True,
+                    },
                 )
         except MigrationFileError as err:
             await async_send_translated_error(hass, connection, msg["id"], "migration_not_safe", str(err))

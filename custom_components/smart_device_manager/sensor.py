@@ -20,6 +20,7 @@ from .const import CONF_CAPABILITY_REMOVED, CONF_LOGICAL_TYPE, LOGICAL_TYPES, SU
 from .coordinator import SDMConfigEntry, SDMCoordinator
 from .core.capability_manager import KIND_LABELS_NL
 from .entities import LogicalEntityMixin, core_device_info, logical_device_parent_id
+from .energy_history import SDMEnergyHistorySensor
 
 
 async def async_setup_entry(
@@ -44,8 +45,11 @@ async def async_setup_entry(
         type_info = LOGICAL_TYPES.get(type_key)
         if type_info is None or type_info["platform"] != "sensor":
             continue
+        entities = [SDMLogicalSensor(entry, subentry, type_key)]
+        if type_key == "energy" and subentry.data.get("create_energy_history"):
+            entities.append(SDMEnergyHistorySensor(entry, subentry))
         async_add_entities(
-            [SDMLogicalSensor(entry, subentry, type_key)],
+            entities,
             config_subentry_id=logical_device_parent_id(subentry),
         )
 

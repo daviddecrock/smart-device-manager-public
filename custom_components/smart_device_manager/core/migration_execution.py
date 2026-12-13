@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -408,6 +409,8 @@ async def _async_apply_yaml_migration_locked(
     group_changes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Apply under a caller-held migration lock (internal helper)."""
+    total_started = time.perf_counter()
+    phase_timings: dict[str, float] = {}
     dashboard_changes = dashboard_changes or []
     group_changes = group_changes or []
     if dashboard_changes and not include_dashboards:
@@ -463,12 +466,16 @@ async def _async_apply_yaml_migration_locked(
     selected_yaml_ids = set(plan.get("yaml_selected_reference_ids", []))
     selected_dashboard_ids = set(plan.get("dashboard_selected_reference_ids", []))
     selected_group_ids = set(plan.get("group_selected_reference_ids", []))
+    phase_started = time.perf_counter()
     prepared_yaml = (
-        await async_add_executor_job_and_wait(hass, 
-            prepare_yaml_file_changes, config_dir, yaml_items
+        await async_add_executor_job_and_wait(
+            hass, prepare_yaml_file_changes, config_dir, yaml_items
         )
         if yaml_items
         else []
+    )
+    phase_timings["prepare_and_revalidate_yaml_files_ms"] = round(
+        (time.perf_counter() - phase_started) * 1000, 1
     )
     prepared = [*prepared_yaml, *dashboard_changes]
     group_manifest: list[dict[str, Any]] = []
@@ -507,6 +514,7 @@ async def _async_apply_yaml_migration_locked(
     if len(paths) != len(set(paths)):
         raise MigrationFileError("duplicate_transaction_path")
 
+    phase_started = time.perf_counter()
     mappings_set = {
         (item["entity_id"], item["target_entity_id"])
         for item in yaml_items
@@ -616,6 +624,9 @@ async def _async_apply_yaml_migration_locked(
         for item in yaml_items
     )
 
+    phase_timings["manifest_preparation_ms"] = round(
+        (time.perf_counter() - phase_started) * 1000, 1
+    )
     transaction = await storage.async_create_recovery_transaction(
         scope=paths,
         include_dashboards=bool(dashboard_changes),
@@ -726,6 +737,7 @@ async def _async_apply_yaml_migration_locked(
     transaction_id = transaction["id"]
     backup_ids: dict[str, str] = {}
     try:
+        phase_started = time.perf_counter()
         for item in [*prepared, *group_manifest]:
             item_kind = item.get("kind", "yaml_file")
             backup = await storage.async_create_recovery_backup(
@@ -759,6 +771,9 @@ async def _async_apply_yaml_migration_locked(
             )
             backup_ids[item["path"]] = backup["id"]
 
+        phase_timings["backup_creation_ms"] = round(
+            (time.perf_counter() - phase_started) * 1000, 1
+        )
         transaction_items = [
             {
                 "path": item["path"],
@@ -888,6 +903,7 @@ async def _async_apply_yaml_migration_locked(
             transaction_id, status="applying"
         )
 
+        phase_started = time.perf_counter()
         dashboard_data = hass.data.get(LOVELACE_DATA) if LOVELACE_DATA is not None else None
         if dashboard_changes and dashboard_data is None:
             raise MigrationFileError("lovelace_runtime_unavailable")
@@ -1012,8 +1028,25 @@ async def _async_apply_yaml_migration_locked(
                 "dashboard_count": len(dashboard_changes),
             },
         )
+        phase_timings["apply_runtime_reload_and_verification_ms"] = round(
+            (time.perf_counter() - phase_started) * 1000, 1
+        )
+        phase_timings["total_ms"] = round(
+            (time.perf_counter() - total_started) * 1000, 1
+        )
+        _LOGGER.info(
+            "SDM migration execution phase timings: %s",
+            phase_timings,
+        )
         return storage.get_recovery_transaction(transaction_id)
     except BaseException as err:
+        phase_timings["failed_total_ms"] = round(
+            (time.perf_counter() - total_started) * 1000, 1
+        )
+        _LOGGER.warning(
+            "SDM migration execution failed; phase timings: %s",
+            phase_timings,
+        )
         current = storage.get_recovery_transaction(transaction_id)
         if current and current["status"] in {"backed_up", "applying"}:
             await storage.async_update_recovery_transaction(

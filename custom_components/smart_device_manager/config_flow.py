@@ -43,6 +43,8 @@ from .adapters.zigbee2mqtt.topics import (
 from .const import (
     CONF_BASE_TOPIC,
     CONF_CAPABILITY_REMOVED,
+    CONF_CREATE_ENERGY_HISTORY,
+    CONF_ENERGY_HISTORY_SOURCES,
     CONF_EVENT_MAP,
     CONF_EVENT_TYPES,
     CONF_LOGICAL_DEVICE_ORIGIN_ID,
@@ -144,10 +146,37 @@ def _same_physical_device(
     return bool(primary_device_id and fallback_device_id and primary_device_id == fallback_device_id)
 
 
+def _is_preservable_energy_source(hass, entity_id: str | None) -> bool:
+    """Only offer preservation for cumulative energy meters with supported units."""
+    if not entity_id:
+        return False
+    state = hass.states.get(entity_id)
+    return bool(
+        state is not None
+        and state.attributes.get("device_class") == "energy"
+        and state.attributes.get("state_class") in ("total", "total_increasing")
+        and state.attributes.get("unit_of_measurement") in ("Wh", "kWh", "MWh")
+    )
+
+
+class _EnergyHistorySelectSelector(SelectSelector):
+    """Accept scalar values from older or inconsistent HA form frontends.
+
+    The selector remains a multi-select in the frontend. Normalizing a single
+    selected entity to a one-item list keeps the config flow contract stable.
+    """
+
+    def __call__(self, value: Any) -> list[str]:
+        if isinstance(value, str):
+            value = [value]
+        return super().__call__(value)
+
+
 def _source_schema(
     type_key: str,
     include_name: bool,
     button_options: list[SelectOptionDict] | None = None,
+    offer_energy_history: bool = True,
 ) -> vol.Schema:
     """Formulier voor de bronnen van een logisch apparaat."""
     info = LOGICAL_TYPES[type_key]
@@ -183,6 +212,8 @@ def _source_schema(
         fields[vol.Optional(CONF_SOURCE_FALLBACK)] = EntitySelector(
             EntitySelectorConfig(**config_kwargs)
         )
+    if type_key == "energy" and offer_energy_history:
+        fields[vol.Optional(CONF_CREATE_ENERGY_HISTORY, default=False)] = bool
     return vol.Schema(fields)
 
 
@@ -376,6 +407,7 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
         device_id: str,
         device_name: str,
         snapshot: dict[str, Any],
+        preserve_energy_sources: set[str] | None = None,
     ) -> dict[str, ConfigSubentry]:
         """Build one parent and all discovered capability subentries in memory."""
         discovered: list[tuple[dict[str, Any], str]] = []
@@ -426,6 +458,8 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
                 CONF_SOURCE_PRIMARY: root_entity["entity_id"],
             }
         )
+        if root_type == "energy" and root_entity["entity_id"] in (preserve_energy_sources or set()):
+            root_data[CONF_CREATE_ENERGY_HISTORY] = True
         root = ConfigSubentry(
             data=MappingProxyType(root_data),
             subentry_type=SUBENTRY_LOGICAL_DEVICE,
@@ -444,6 +478,8 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
                     CONF_LOGICAL_DEVICE_PARENT_ID: root.subentry_id,
                 }
             )
+            if type_key == "energy" and entity["entity_id"] in (preserve_energy_sources or set()):
+                data[CONF_CREATE_ENERGY_HISTORY] = True
             subentry = ConfigSubentry(
                 data=MappingProxyType(data),
                 subentry_type=SUBENTRY_LOGICAL_DEVICE,
@@ -677,6 +713,20 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
             return self.async_abort(reason="no_supported_capabilities")
 
         if user_input is not None:
+            requested_energy_history = set(
+                user_input.get(CONF_ENERGY_HISTORY_SOURCES, [])
+            )
+            eligible_energy_history = {
+                entity["entity_id"]
+                for entity in unlinked_entities
+                if self._logical_type_for_entity(
+                    entity["domain"], entity.get("device_class")
+                ) == "energy"
+                and _is_preservable_energy_source(self.hass, entity["entity_id"])
+            }
+            if not requested_energy_history.issubset(eligible_energy_history):
+                return self.async_abort(reason="energy_history_source_changed")
+
             name = str(
                 user_input.get(CONF_NAME)
                 or self._device_parent_name
@@ -698,8 +748,10 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
 
             creation_name = self._device_parent_name or name
             creation_snapshot = {**snapshot, "entities": unlinked_entities}
+            preserve_energy_sources = requested_energy_history
             new_subentries = self._create_device_subentries(
-                self._device_id, creation_name, creation_snapshot
+                self._device_id, creation_name, creation_snapshot,
+                preserve_energy_sources,
             )
             if not new_subentries:
                 return self.async_abort(reason="no_supported_capabilities")
@@ -757,11 +809,31 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
             for entity, type_key in capabilities
         ]
         default_name = self._device_parent_name or self._device_name
+        confirm_fields: dict[Any, Any] = {
+            vol.Required(CONF_NAME, default=default_name): str
+        }
+        energy_options = [
+            SelectOptionDict(
+                value=entity["entity_id"],
+                label=(
+                    f"{entity.get('name') or entity['entity_id']} — Energie cumulatief"
+                ),
+            )
+            for entity in unlinked_entities
+            if self._logical_type_for_entity(entity["domain"], entity.get("device_class")) == "energy"
+            and _is_preservable_energy_source(self.hass, entity["entity_id"])
+        ]
+        if energy_options:
+            confirm_fields[vol.Optional(CONF_ENERGY_HISTORY_SOURCES, default=[])] = _EnergyHistorySelectSelector(
+                SelectSelectorConfig(
+                    options=energy_options,
+                    mode=SelectSelectorMode.DROPDOWN,
+                    multiple=True,
+                )
+            )
         return self.async_show_form(
             step_id="device_confirm",
-            data_schema=vol.Schema(
-                {vol.Required(CONF_NAME, default=default_name): str}
-            ),
+            data_schema=vol.Schema(confirm_fields),
             description_placeholders={
                 "device_name": self._device_name,
                 "capability_list": "; ".join(capability_labels),
@@ -781,6 +853,12 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
             return self.async_abort(reason="no_buttons")
         if user_input is not None:
             errors = self._validate(type_key, user_input)
+            if (
+                type_key == "energy"
+                and user_input.get(CONF_CREATE_ENERGY_HISTORY)
+                and not _is_preservable_energy_source(self.hass, user_input.get(CONF_SOURCE_PRIMARY))
+            ):
+                errors[CONF_CREATE_ENERGY_HISTORY] = "energy_history_not_supported"
             if not errors:
                 data = {**self._base, **self._clean(user_input)}
                 if type_key == "button":
@@ -810,9 +888,27 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
             return self.async_abort(reason="no_buttons")
         if user_input is not None:
             errors = self._validate(type_key, user_input)
+            if (
+                type_key == "energy"
+                and (
+                    subentry.data.get(CONF_CREATE_ENERGY_HISTORY)
+                    or user_input.get(CONF_CREATE_ENERGY_HISTORY)
+                )
+                and not _is_preservable_energy_source(self.hass, user_input.get(CONF_SOURCE_PRIMARY))
+            ):
+                errors[
+                    CONF_CREATE_ENERGY_HISTORY
+                    if user_input.get(CONF_CREATE_ENERGY_HISTORY)
+                    else CONF_SOURCE_PRIMARY
+                ] = "energy_history_not_supported"
             if not errors:
                 cleaned = self._clean(user_input)
                 data = {CONF_LOGICAL_TYPE: type_key, **cleaned}
+                if (
+                    subentry.data.get(CONF_CREATE_ENERGY_HISTORY)
+                    or user_input.get(CONF_CREATE_ENERGY_HISTORY)
+                ):
+                    data[CONF_CREATE_ENERGY_HISTORY] = True
                 parent_id = subentry.data.get(CONF_LOGICAL_DEVICE_PARENT_ID)
                 if parent_id:
                     data[CONF_LOGICAL_DEVICE_PARENT_ID] = parent_id
@@ -829,7 +925,12 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
                     title=cleaned[CONF_NAME],
                     data=data,
                 )
-        schema = _source_schema(type_key, include_name=True, button_options=options)
+        schema = _source_schema(
+            type_key,
+            include_name=True,
+            button_options=options,
+            offer_energy_history=not bool(subentry.data.get(CONF_CREATE_ENERGY_HISTORY)),
+        )
         suggested = user_input or dict(subentry.data)
         return self.async_show_form(
             step_id="reconfigure",
