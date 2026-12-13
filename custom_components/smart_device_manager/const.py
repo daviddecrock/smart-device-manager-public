@@ -55,6 +55,8 @@ CONF_LOGICAL_DEVICE_ORIGIN_ID = "logical_device_origin_id"
 CONF_LOGICAL_DEVICE_ORIGIN_SOURCE_ID = "logical_device_origin_source_id"
 CONF_PARTIAL_MIGRATION_DEVICE = "partial_migration_device"
 CONF_SOURCE_PRIMARY = "source_primary"
+CONF_CREATE_ENERGY_HISTORY = "create_energy_history"
+CONF_ENERGY_HISTORY_SOURCES = "energy_history_sources"
 # Preserved capability: do not route commands to the previous physical source.
 CONF_SOURCE_SUSPENDED = "source_suspended"
 # Deleted root capability remains as a hidden stable parent anchor for siblings.
