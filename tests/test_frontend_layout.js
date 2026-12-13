@@ -2453,3 +2453,14 @@ test("every existing replacement capability has an explicit not-present choice",
   assert.match(source, /Niet aanwezig · SDM-functie behouden en opschorten/);
   assert.match(source, /Geen passende entiteit op dit apparaat\. Kies “Niet aanwezig”/);
 });
+
+
+test("energy history selector label exists in Dutch and English panel translations", () => {
+  const nl = source.match(/const I18N = \{\s*nl: \{([\s\S]*?)\n  \},\s*en: \{/);
+  const en = source.match(/\n  en: \{([\s\S]*?)\n  \},\n\};/);
+
+  assert.ok(nl, "Dutch panel translations must exist");
+  assert.ok(en, "English panel translations must exist");
+  assert.match(nl[1], /f_energy_history_sources:\s*"Extra cumulatieve energiesensor per energiemeter \(optioneel\)"/);
+  assert.match(en[1], /f_energy_history_sources:\s*"Additional cumulative energy history sensor per energy meter \(optional\)"/);
+});
