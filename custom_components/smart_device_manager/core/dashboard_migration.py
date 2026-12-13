@@ -356,6 +356,7 @@ async def async_prepare_dashboard_storage_changes(
     physical_device_id: str | None = None,
     selected_reference_ids: list[str] | set[str] | tuple[str, ...] | None = None,
     ignore_logical_device_ids: set[str] | None = None,
+    inventory_is_fresh: bool = False,
 ) -> dict[str, Any]:
     """Prepare selected exact dashboard references without changing Home Assistant."""
     import hashlib
@@ -393,24 +394,26 @@ async def async_prepare_dashboard_storage_changes(
         )
         return result
 
-    # YAML dashboards cache their parsed configuration. Force a fresh read
-    # before rebuilding the inventory so the preview cannot rely on stale data.
+    # Migration callers may pass the request-local inventory built by
+    # async_build_overview after forcing YAML dashboards to reload. Reuse that
+    # exact inventory instead of loading and traversing every dashboard again.
     reload_issues: list[dict[str, Any]] = []
-    for url_path, loaded_dashboard in data.dashboards.items():
-        if getattr(loaded_dashboard, "mode", None) != "yaml":
-            continue
-        try:
-            await loaded_dashboard.async_load(True)
-        except Exception as err:  # noqa: BLE001 - unreadable dashboards block migration
-            meta = getattr(loaded_dashboard, "config", None) or {}
-            reload_issues.append({
-                "url_path": url_path,
-                "title": meta.get("title") or ("Overzicht" if url_path is None else str(url_path)),
-                "mode": "yaml",
-                "reason": "reload_error",
-                "error_type": type(err).__name__,
-            })
-    dashboard_inventory = await async_discover_dashboard_entity_references(hass)
+    if not inventory_is_fresh:
+        for url_path, loaded_dashboard in data.dashboards.items():
+            if getattr(loaded_dashboard, "mode", None) != "yaml":
+                continue
+            try:
+                await loaded_dashboard.async_load(True)
+            except Exception as err:  # noqa: BLE001 - unreadable dashboards block migration
+                meta = getattr(loaded_dashboard, "config", None) or {}
+                reload_issues.append({
+                    "url_path": url_path,
+                    "title": meta.get("title") or ("Overzicht" if url_path is None else str(url_path)),
+                    "mode": "yaml",
+                    "reason": "reload_error",
+                    "error_type": type(err).__name__,
+                })
+        dashboard_inventory = await async_discover_dashboard_entity_references(hass)
     scan_status = dashboard_inventory.get("scan_status", "unavailable")
     scan_issues = [
         {
@@ -543,7 +546,7 @@ async def async_prepare_dashboard_storage_changes(
             )
             continue
         try:
-            config = await dashboard.async_load(mode == "yaml")
+            config = await dashboard.async_load(mode == "yaml" and not inventory_is_fresh)
         except Exception:  # noqa: BLE001 - unavailable dashboard blocks the whole plan
             blocked += len(dashboard_references)
             all_items.extend(
