@@ -1072,7 +1072,9 @@ def _dashboard_path_parts(location: str) -> list[str | int] | None:
     if not isinstance(location, str) or not location:
         return None
     parts: list[str | int] = []
-    for match in re.finditer(r"([A-Za-z0-9_-]+)|\[(\d+)\]", location):
+    # Card-mod selector keys such as ``mushroom-shape-icon$`` are valid
+    # mapping keys and must remain addressable during rollback validation.
+    for match in re.finditer(r"([A-Za-z0-9_$-]+)|\[(\d+)\]", location):
         token = match.group(1) if match.group(1) is not None else match.group(2)
         parts.append(int(token) if match.group(2) is not None else token)
     if not parts or "".join(
