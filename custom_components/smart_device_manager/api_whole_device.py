@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -35,6 +34,7 @@ from .const import (
     SUBENTRY_LOGICAL_DEVICE,
 )
 from .core.replacement_detection import _compatible, _source_signature
+from .core.dashboard_scope import entity_ids_in_attribute_value, integration_scope_entity_ids
 from .core.storage_recovery import _is_terminal_rollback
 from .overview import async_build_overview, migration_recovery_for_panel
 from .usage import _finders, async_create_text_index
@@ -43,6 +43,10 @@ from .api_replacement import (
     _apply_subentry_source_updates,
     _replacement_lineage_id,
     _replacement_lineage_members,
+)
+from .api_button_replacement import (
+    _apply_button_replacement,
+    _build_button_replacement_preview,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -252,7 +256,9 @@ def _build_whole_replacement_preview(
     if not members:
         raise ValueError("logical_device_not_found")
     if any(item.data.get(CONF_LOGICAL_TYPE) == "button" for item in members):
-        raise ValueError("whole_replacement_button_not_supported")
+        return _build_button_replacement_preview(
+            hass, entry, parent_id, members, ignored_device_ids
+        )
     old_device_id = _source_device_identity(hass, members)
     entity_registry = er.async_get(hass)
     device_registry = dr.async_get(hass)
@@ -486,41 +492,15 @@ def _device_reference_finders() -> dict[str, Any]:
     return finders
 
 
-_ENTITY_ID_VALUE_RE = re.compile(
-    r"(?<![A-Za-z0-9_])([a-z][a-z0-9_]*\.[a-z0-9_]+)(?![A-Za-z0-9_])"
-)
-
-
 def _entity_ids_in_attribute_value(value: Any) -> set[str]:
-    """Collect entity IDs from nested live state attributes without evaluating templates."""
-    found: set[str] = set()
-    pending = [value]
-    while pending:
-        current = pending.pop()
-        if isinstance(current, str):
-            found.update(match.group(1) for match in _ENTITY_ID_VALUE_RE.finditer(current))
-        elif isinstance(current, Mapping):
-            pending.extend(current.keys())
-            pending.extend(current.values())
-        elif isinstance(current, (list, tuple, set)):
-            pending.extend(current)
-    return found
+    """Compatibility wrapper for the shared dashboard-scope resolver."""
+    return entity_ids_in_attribute_value(value)
 
 
 def _integration_scope_entity_ids(hass: HomeAssistant, integration_domain: str) -> set[str]:
-    """Resolve a literal integration_entities() scope and its current entity-ID attributes."""
-    entity_registry = er.async_get(hass)
-    scoped = {
-        item.entity_id
-        for item in entity_registry.entities.values()
-        if item.platform == integration_domain
-    }
-    resolved = set(scoped)
-    for entity_id in scoped:
-        state = hass.states.get(entity_id)
-        if state is not None:
-            resolved.update(_entity_ids_in_attribute_value(state.attributes))
-    return resolved
+    """Compatibility wrapper for the shared dashboard-scope resolver."""
+    entity_ids, _complete = integration_scope_entity_ids(hass, integration_domain)
+    return entity_ids
 
 
 async def _scan_parent_usage(
@@ -705,19 +685,20 @@ async def _scan_parent_usage(
 
     if dashboard_scan.get("scan_status") != "complete":
         errors.append({"source": "dashboards", "reason": "scan_incomplete"})
-    integration_scope_cache: dict[str, set[str]] = {}
+    integration_scope_cache: dict[str, tuple[set[str], bool]] = {}
     for item in dashboard_scan.get("dynamic_references", []):
         matching_ids = sorted(set(item.get("entity_ids", [])).intersection(entity_ids))
-        scoped_matches: list[str] = []
+        scope_incomplete = False
         for integration_domain in item.get("bounded_integration_domains", []):
             if integration_domain not in integration_scope_cache:
-                integration_scope_cache[integration_domain] = _integration_scope_entity_ids(
+                integration_scope_cache[integration_domain] = integration_scope_entity_ids(
                     hass, integration_domain
                 )
-            scoped_matches.extend(
-                sorted(set(entity_ids).intersection(integration_scope_cache[integration_domain]))
-            )
-        matching_ids = sorted(set(matching_ids).union(scoped_matches))
+            scoped_ids, complete = integration_scope_cache[integration_domain]
+            if not complete:
+                scope_incomplete = True
+            matching_ids.extend(sorted(set(entity_ids).intersection(scoped_ids)))
+        matching_ids = sorted(set(matching_ids))
         if matching_ids:
             possible_references.append({
                 "source": "dashboard_dynamic",
@@ -728,18 +709,24 @@ async def _scan_parent_usage(
                 "reason": item.get("reason") or "dashboard_dynamic_reference_not_evaluated",
             })
         elif (
-            not item.get("entity_ids")
+            scope_incomplete
             or item.get("unbounded")
-        ) and not item.get("bounded_integration_domains"):
-            # A dynamic lookup without a statically identifiable entity or a
-            # resolvable, literal integration scope remains a genuine gap.
-            # Bounded integration scopes are checked against the live entity
-            # registry and current entity-ID values in their state attributes.
+            or item.get("opaque_lookup")
+            or (
+                not item.get("entity_ids")
+                and not item.get("bounded_integration_domains")
+            )
+        ):
+            # Missing integration roots or a traversal-limit hit cannot prove
+            # that the selected entity is absent from a bounded live scope.
             errors.append({
                 "source": "dashboards",
                 "dashboard": item.get("dashboard_title") or item.get("dashboard"),
                 "location": item.get("location"),
-                "reason": "dynamic_reference_cannot_be_attributed",
+                "reason": (
+                    "dynamic_reference_scope_incomplete"
+                    if scope_incomplete else "dynamic_reference_cannot_be_attributed"
+                ),
             })
     # Auto-generated/strategy dashboards derive their cards from the current
     # entity registry. They adapt when an entity is removed and contain no
@@ -854,6 +841,8 @@ async def ws_whole_replacement_preview(
     vol.Required("candidate_entities"): {str: str},
     vol.Required("missing_capability_ids"): [str],
     vol.Optional("missing_action"): vol.In(["keep"]),
+    vol.Optional("button_action_mapping", default={}): {str: str},
+    vol.Optional("button_new_event_types", default=[]): [str],
 })
 @websocket_api.require_admin
 @websocket_api.async_response
@@ -872,6 +861,18 @@ async def ws_whole_replacement_apply(
                 )
                 if msg["preview_token"] != preview["preview_token"]:
                     raise ValueError("whole_replacement_preview_stale")
+                if preview.get("replacement_kind") == "zigbee_button":
+                    if msg["candidate_entities"] or msg["missing_capability_ids"]:
+                        raise ValueError("whole_replacement_button_payload_invalid")
+                    result = _apply_button_replacement(
+                        hass, entry, preview, msg["candidate_device_id"],
+                        msg.get("button_action_mapping", {}),
+                        msg.get("button_new_event_types", []),
+                        set(storage.list_ignored_devices()),
+                    )
+                    hass.bus.async_fire("sdm_config_updated")
+                    connection.send_result(msg["id"], result)
+                    return
                 device = next(
                     (item for item in preview["devices"] if item["device_id"] == msg["candidate_device_id"]),
                     None,
