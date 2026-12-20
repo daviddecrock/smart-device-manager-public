@@ -47,6 +47,7 @@ from .const import (
     CONF_ENERGY_HISTORY_SOURCES,
     CONF_EVENT_MAP,
     CONF_EVENT_TYPES,
+    CONF_HIDE_SOURCE_ENTITY,
     CONF_LOGICAL_DEVICE_ORIGIN_ID,
     CONF_LOGICAL_DEVICE_PARENT_ID,
     CONF_LOGICAL_TYPE,
@@ -62,6 +63,7 @@ from .const import (
 )
 from .core.events import event_types_for, parse_event_map
 from .core.replacement_detection import _source_signature
+from .core.source_visibility import sync_source_entity_visibility
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -69,6 +71,24 @@ _LOGGER = logging.getLogger(__name__)
 def _validate_base_topic(value: str | None) -> str:
     """Validate and normalize the MQTT topic root entered by the user."""
     return normalize_base_topic(value)
+
+
+def _linked_physical_device_ids(entity_registry, entry) -> set[str]:
+    """Return physical devices with at least one source already linked to SDM."""
+    linked_device_ids: set[str] = set()
+    for subentry in entry.subentries.values():
+        if subentry.subentry_type != SUBENTRY_LOGICAL_DEVICE:
+            continue
+        for source in (
+            subentry.data.get(CONF_SOURCE_PRIMARY),
+            subentry.data.get(CONF_SOURCE_FALLBACK),
+        ):
+            if not source:
+                continue
+            entity = entity_registry.async_get(source)
+            if entity is not None and entity.device_id:
+                linked_device_ids.add(entity.device_id)
+    return linked_device_ids
 
 
 class SmartDeviceManagerConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -190,11 +210,6 @@ def _source_schema(
         if include_name:
             button_fields[vol.Required(CONF_NAME)] = str
         button_fields[vol.Required(CONF_SOURCE_PRIMARY)] = select
-        button_fields[vol.Optional(CONF_SOURCE_FALLBACK)] = SelectSelector(
-            SelectSelectorConfig(
-                options=button_options or [], mode=SelectSelectorMode.DROPDOWN
-            )
-        )
         button_fields[vol.Optional(CONF_EVENT_MAP)] = TextSelector(
             TextSelectorConfig(multiline=True)
         )
@@ -226,6 +241,7 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
     _device_snapshot: dict[str, Any] | None = None
     _device_parent_id: str | None = None
     _device_parent_name: str | None = None
+    _button_device_ieee: str | None = None
 
     def _button_devices(self) -> list[dict[str, Any]]:
         """Zigbee-apparaten met acties (knoppen), uit de Zigbee2MQTT-adapter."""
@@ -276,33 +292,46 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
             options.append(SelectOptionDict(value=parent_id, label=label))
         return sorted(options, key=lambda option: option["label"].casefold())
 
-    def _validate_button(self, user_input: dict[str, Any]) -> dict[str, str]:
+    def _validate_button(
+        self,
+        user_input: dict[str, Any],
+        existing_event_types: list[str] | None = None,
+    ) -> dict[str, str]:
         errors: dict[str, str] = {}
         devices = {d["friendly_name"]: d for d in self._button_devices()}
         primary = user_input.get(CONF_SOURCE_PRIMARY)
-        fallback = user_input.get(CONF_SOURCE_FALLBACK)
-        if primary and fallback and primary == fallback:
-            errors[CONF_SOURCE_FALLBACK] = "same_source"
-        elif _same_physical_device(self.hass, primary, fallback, devices):
-            errors[CONF_SOURCE_FALLBACK] = "same_device"
         mapping, valid = parse_event_map(user_input.get(CONF_EVENT_MAP))
         if not valid:
             errors[CONF_EVENT_MAP] = "bad_event_map"
-        else:
-            known = {
-                action
-                for key in (primary, fallback)
-                if key in devices
-                for action in devices[key]["actions"]
-            }
-            if any(source not in known for source in mapping):
-                errors[CONF_EVENT_MAP] = "unknown_action"
+            return errors
+        device = devices.get(primary)
+        known = set(device.get("actions", [])) if device else set()
+        if any(source not in known for source in mapping):
+            errors[CONF_EVENT_MAP] = "unknown_action"
+        if existing_event_types is not None and any(
+            target not in existing_event_types for target in mapping.values()
+        ):
+            errors[CONF_EVENT_MAP] = "unknown_action"
         return errors
 
     def _with_source_signature(self, data: dict[str, Any]) -> dict[str, Any]:
         """Persist source identity metadata so later replacements remain matchable."""
         if data.get(CONF_LOGICAL_TYPE) == "button":
-            return data
+            source_id = data.get(CONF_SOURCE_PRIMARY)
+            device = next(
+                (item for item in self._button_devices()
+                 if item.get("friendly_name") == source_id),
+                None,
+            )
+            ieee_address = device.get("ieee_address") if device else None
+            if not isinstance(ieee_address, str) or not ieee_address:
+                return data
+            signature = {
+                "zigbee_ieee_address": ieee_address,
+                "manufacturer": device.get("vendor"),
+                "model": device.get("model"),
+            }
+            return {**data, CONF_SOURCE_SIGNATURE: signature}
         source_id = data.get(CONF_SOURCE_PRIMARY)
         if not isinstance(source_id, str):
             return data
@@ -313,20 +342,34 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
             signature["device"] = list(signature["device"])
         return {**data, CONF_SOURCE_SIGNATURE: signature}
 
-    def _with_event_types(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Bewaar de lijst met actienamen bij het apparaat."""
+    def _with_event_types(
+        self,
+        data: dict[str, Any],
+        existing_event_types: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Behoud bij bronvervanging de bestaande logische eventcontracten."""
+        if existing_event_types is not None:
+            return {
+                **data,
+                CONF_EVENT_TYPES: list(dict.fromkeys(
+                    value for value in existing_event_types
+                    if isinstance(value, str) and value
+                )),
+            }
         devices = {d["friendly_name"]: d for d in self._button_devices()}
         mapping, _ = parse_event_map(data.get(CONF_EVENT_MAP))
-        actions = [
-            devices[name]["actions"]
-            for name in (data.get(CONF_SOURCE_PRIMARY), data.get(CONF_SOURCE_FALLBACK))
-            if name in devices
-        ]
+        device = devices.get(data.get(CONF_SOURCE_PRIMARY))
+        actions = [device.get("actions", [])] if device else []
         return {**data, CONF_EVENT_TYPES: event_types_for(actions, mapping)}
 
-    def _validate(self, type_key: str, user_input: dict[str, Any]) -> dict[str, str]:
+    def _validate(
+        self,
+        type_key: str,
+        user_input: dict[str, Any],
+        existing_event_types: list[str] | None = None,
+    ) -> dict[str, str]:
         if type_key == "button":
-            return self._validate_button(user_input)
+            return self._validate_button(user_input, existing_event_types)
         errors: dict[str, str] = {}
         primary = user_input.get(CONF_SOURCE_PRIMARY)
         if primary:
@@ -343,6 +386,8 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
         """List physical HA devices that expose at least one supported entity."""
         device_registry = dr.async_get(self.hass)
         entity_registry = er.async_get(self.hass)
+        entry = self._get_entry()
+        linked_device_ids = _linked_physical_device_ids(entity_registry, entry)
         supported_by_device: dict[str, int] = {}
         for item in entity_registry.entities.values():
             if (
@@ -362,6 +407,11 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
 
         options: list[SelectOptionDict] = []
         for device in device_registry.devices:
+            # Adding a physical device is an all-capabilities operation. Once
+            # any source has been linked (including a separate-source child),
+            # the remaining capabilities must not be offered as a new device.
+            if device.id in linked_device_ids:
+                continue
             count = supported_by_device.get(device.id, 0)
             if not count:
                 continue
@@ -380,6 +430,39 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
                 else f"{name} ({count} {suffix})"
             )
             options.append(SelectOptionDict(value=device.id, label=label))
+        # Zigbee2MQTT-knoppen hebben geen gewone HA-entiteiten, maar horen
+        # wel thuis in de automatische selectie van fysieke apparaten.
+        linked_button_ieees: set[str] = set()
+        current_buttons = {
+            item.get("friendly_name"): item for item in self._button_devices()
+        }
+        for subentry in entry.subentries.values():
+            if subentry.data.get(CONF_LOGICAL_TYPE) != "button":
+                continue
+            signature = subentry.data.get(CONF_SOURCE_SIGNATURE) or {}
+            ieee = signature.get("zigbee_ieee_address")
+            if isinstance(ieee, str) and ieee:
+                linked_button_ieees.add(ieee)
+            else:
+                current = current_buttons.get(subentry.data.get(CONF_SOURCE_PRIMARY))
+                if current and isinstance(current.get("ieee_address"), str):
+                    linked_button_ieees.add(current["ieee_address"])
+
+        for button in current_buttons.values():
+            ieee = button.get("ieee_address")
+            name = button.get("friendly_name")
+            if (
+                not isinstance(ieee, str) or not ieee
+                or not isinstance(name, str) or not name
+                or ieee in linked_button_ieees
+            ):
+                continue
+            details = " · ".join(
+                part for part in (button.get("vendor"), button.get("model")) if part
+            )
+            suffix = "knop" if not self.hass.config.language.startswith("en") else "button"
+            label = f"{name} · {details} ({suffix})" if details else f"{name} ({suffix})"
+            options.append(SelectOptionDict(value=f"zigbee_button:{ieee}", label=label))
         return sorted(options, key=lambda option: option["label"].casefold())
 
     @staticmethod
@@ -573,6 +656,17 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
             valid_ids = {option["value"] for option in options}
             if device_id not in valid_ids:
                 return self.async_abort(reason="invalid_device")
+            if isinstance(device_id, str) and device_id.startswith("zigbee_button:"):
+                self._button_device_ieee = device_id.removeprefix("zigbee_button:")
+                button = next(
+                    (item for item in self._button_devices()
+                     if item.get("ieee_address") == self._button_device_ieee),
+                    None,
+                )
+                if button is None:
+                    return self.async_abort(reason="device_inventory_incomplete")
+                self._device_name = str(button["friendly_name"])
+                return await self.async_step_device_confirm()
             snapshot = build_device_capability_snapshot_for_device(self.hass, device_id)
             if snapshot["status"] != "available" or snapshot["complete"] is not True:
                 return self.async_abort(reason="device_inventory_incomplete")
@@ -603,6 +697,58 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
     async def async_step_device_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> SubentryFlowResult:
+        if self._button_device_ieee:
+            button = next(
+                (item for item in self._button_devices()
+                 if item.get("ieee_address") == self._button_device_ieee),
+                None,
+            )
+            if button is None:
+                return self.async_abort(reason="device_inventory_incomplete")
+            entry = self._get_entry()
+            for subentry in entry.subentries.values():
+                if subentry.data.get(CONF_LOGICAL_TYPE) != "button":
+                    continue
+                signature = subentry.data.get(CONF_SOURCE_SIGNATURE) or {}
+                existing_ieee = signature.get("zigbee_ieee_address")
+                if existing_ieee == self._button_device_ieee or (
+                    not existing_ieee
+                    and subentry.data.get(CONF_SOURCE_PRIMARY) == button.get("friendly_name")
+                ):
+                    return self.async_abort(reason="device_sources_already_linked")
+            if user_input is not None:
+                name = str(user_input.get(CONF_NAME) or "").strip()
+                if not name:
+                    return self.async_show_form(
+                        step_id="device_confirm",
+                        data_schema=vol.Schema({vol.Required(CONF_NAME): str}),
+                        errors={CONF_NAME: "required"},
+                        description_placeholders={
+                            "device_name": self._device_name,
+                            "capability_list": ", ".join(button.get("actions", [])),
+                        },
+                    )
+                data = self._with_source_signature({
+                    CONF_NAME: name,
+                    CONF_LOGICAL_TYPE: "button",
+                    CONF_SOURCE_PRIMARY: button["friendly_name"],
+                })
+                data = self._with_event_types(data)
+                if not data.get(CONF_EVENT_TYPES):
+                    return self.async_abort(reason="no_supported_capabilities")
+                self.hass.bus.async_fire("sdm_config_updated")
+                return self.async_create_entry(title=name, data=data)
+            return self.async_show_form(
+                step_id="device_confirm",
+                data_schema=vol.Schema({
+                    vol.Required(CONF_NAME, default=self._device_name): str
+                }),
+                description_placeholders={
+                    "device_name": self._device_name,
+                    "capability_list": ", ".join(button.get("actions", [])),
+                },
+            )
+
         if not self._device_id or not self._device_name:
             return self.async_abort(reason="step_data_missing")
 
@@ -862,6 +1008,7 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
             if not errors:
                 data = {**self._base, **self._clean(user_input)}
                 if type_key == "button":
+                    data = self._with_source_signature(data)
                     data = self._with_event_types(data)
                 else:
                     data = self._with_source_signature(data)
@@ -887,7 +1034,13 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
         if type_key == "button" and not options:
             return self.async_abort(reason="no_buttons")
         if user_input is not None:
-            errors = self._validate(type_key, user_input)
+            existing_event_types = (
+                subentry.data.get(CONF_EVENT_TYPES)
+                if type_key == "button"
+                and isinstance(subentry.data.get(CONF_EVENT_TYPES), list)
+                else None
+            )
+            errors = self._validate(type_key, user_input, existing_event_types)
             if (
                 type_key == "energy"
                 and (
@@ -913,9 +1066,16 @@ class LogicalDeviceSubentryFlow(ConfigSubentryFlow):
                 if parent_id:
                     data[CONF_LOGICAL_DEVICE_PARENT_ID] = parent_id
                 if type_key == "button":
-                    data = self._with_event_types(data)
+                    data = self._with_source_signature(data)
+                    data = self._with_event_types(data, existing_event_types)
                 else:
                     data = self._with_source_signature(data)
+                    data[CONF_HIDE_SOURCE_ENTITY] = subentry.data.get(
+                        CONF_HIDE_SOURCE_ENTITY, False
+                    )
+                    sync_source_entity_visibility(
+                        self.hass, dict(subentry.data), data
+                    )
                 # The receiving panel debounces this signal until HA has
                 # committed the subentry update.
                 self.hass.bus.async_fire("sdm_config_updated")
