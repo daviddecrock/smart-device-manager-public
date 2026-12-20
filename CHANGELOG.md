@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.15.0
+- Zigbee-knopacties en native Home Assistant-apparaattriggers kunnen via SDM worden gemigreerd. De logische knop behoudt de automatiseringstriggers bij vervanging van de fysieke knop; de vervanging en actiemapping verlopen expliciet.
+- Fysieke bronentiteiten kunnen per logisch apparaat centraal verborgen of opnieuw zichtbaar gemaakt worden. Individuele broninstellingen blijven beschikbaar; SDM herstelt alleen de zichtbaarheid die het zelf heeft aangepast.
+- Migratie en herstel zijn verder aangescherpt: veilige migratie zonder bestaande verwijzingen, behoud van reeds naar SDM omgezette verwijzingen, afhankelijkheidsbewuste rollback en detectie van gewijzigde entity-ID's.
+- Migratie per apparaat is ook beschikbaar voor apparaten met één entiteit. Dashboardinventarisatie en verwijzingsdetectie zijn uitgebreid en efficiënter gemaakt.
+- Beheerpaneelverbeteringen voor dynamische dashboardverwijzingen en bron-/apparaatbediening.
+
 ## 0.14.0
 - Optionele cumulatieve energiesensor per energiemeter: bewaart een eigen cumulatieve teller over fysieke bronwissels, met persistente baseline en veiligheidsbevriezing bij onverwachte tellerreset. De bestaande reguliere energiesensor blijft ongewijzigd.
 - Bestaande energiegeschiedenis kan later expliciet worden ingeschakeld vanuit de broninstellingen; ongeldige of verouderde selecties worden gevalideerd.
