@@ -70,5 +70,5 @@ def no_mqtt():
 
 @pytest.fixture(autouse=True)
 def enable_custom_integrations_compat(enable_custom_integrations):
-    """Enable custom integration loading with the legacy HA test harness."""
+    """Ensure custom integration loading is enabled for every test."""
     yield
