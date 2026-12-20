@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
@@ -35,6 +36,8 @@ from .migration_rollback import (
 def _sha256(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
+
+_LOGGER = logging.getLogger(__name__)
 
 STALE_MIGRATION_TEMP_AGE_SECONDS = 24 * 60 * 60
 
@@ -340,11 +343,27 @@ def apply_prepared_yaml_changes(
 
     written: list[str] = []
     for path, item in paths:
-        _atomic_replace(
-            path,
-            item["migrated_text"].encode("utf-8"),
-            item["mode"],
-            item["original_sha256"],
+        write_started = time.perf_counter()
+        _LOGGER.info(
+            "SDM migration file replacement started: path=%s",
+            item["path"],
+        )
+        try:
+            _atomic_replace(
+                path,
+                item["migrated_text"].encode("utf-8"),
+                item["mode"],
+                item["original_sha256"],
+            )
+        except BaseException:
+            _LOGGER.exception(
+                "SDM migration file replacement failed: path=%s duration_ms=%.1f",
+                item["path"], (time.perf_counter() - write_started) * 1000,
+            )
+            raise
+        _LOGGER.info(
+            "SDM migration file replacement completed: path=%s duration_ms=%.1f",
+            item["path"], (time.perf_counter() - write_started) * 1000,
         )
         written.append(item["path"])
 
@@ -616,6 +635,24 @@ def restore_yaml_backups(
 
     for item in files:
         file_path = item.get("path", "<unknown>")
+        previous = previous_by_path.get(file_path)
+        if (
+            item.get("kind") == "dashboard_storage"
+            and isinstance(previous, dict)
+            and previous.get("status") == "skipped"
+            and previous.get("reason")
+            == "dashboard_storage_file_missing_manual_backup_required"
+        ):
+            # Once a storage dashboard file was absent during rollback, SDM
+            # must never recreate it from its migration backup. Even if the
+            # user later restores it from a Home Assistant backup, leave it
+            # untouched and retain the explicit manual-recovery outcome.
+            file_results.append({
+                "path": file_path,
+                "status": "skipped",
+                "reason": "dashboard_storage_file_missing_manual_backup_required",
+            })
+            continue
         try:
             path = _safe_file_path(config_dir, item["path"])
             original = item["original_text"].encode("utf-8")
@@ -1029,6 +1066,16 @@ def restore_yaml_backups(
                 })
         except MigrationFileError as err:
             reason = str(err) or type(err).__name__
+            if reason == "file_unavailable" and item.get("kind") == "dashboard_storage":
+                # A missing .storage dashboard is intentionally not restored
+                # from SDM's migration backup. Recovery, if needed, belongs
+                # to the user's Home Assistant backup.
+                file_results.append({
+                    "path": file_path,
+                    "status": "skipped",
+                    "reason": "dashboard_storage_file_missing_manual_backup_required",
+                })
+                continue
             details = (
                 err.details
                 if isinstance(err, MigrationFileError) and err.details
