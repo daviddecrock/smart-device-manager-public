@@ -796,6 +796,7 @@ async def test_capability_only_migration_plan_scopes_to_one_function(hass, monke
         "id": "cover-position",
         "name": "Positie",
         "entity_id": "cover.sdm_position",
+        "sources": [],
     }]
     assert plan["status"] == "ready_for_review"
 
@@ -952,6 +953,285 @@ async def test_yaml_migration_holds_shared_lock_from_scan_through_apply(
     }
 
 
+async def test_zero_reference_migration_creates_and_rolls_back_identity_snapshot(
+    hass,
+):
+    """A full scan with no references still gets a checksummed recovery transaction."""
+    import json
+    from pathlib import Path
+
+    from homeassistant.helpers import entity_registry as er
+
+    from .test_logical import _setup, _sub
+    from custom_components.smart_device_manager.core.migration_execution import (
+        _async_apply_yaml_migration_locked,
+        async_rollback_yaml_migration,
+    )
+
+    registry = er.async_get(hass)
+    registry.async_get_or_create(
+        "light", "test", "unused_lamp",
+        suggested_object_id="unused_lamp",
+    )
+    hass.states.async_set("light.unused_lamp", "off")
+    entry = await _setup(hass, [_sub("Unused lamp", "light", "light.unused_lamp")])
+    logical_id = next(iter(entry.subentries))
+    registry = er.async_get(hass)
+    logical_entity_entry = next(
+        item for item in registry.entities.values()
+        if item.platform == "smart_device_manager"
+        and item.config_entry_id == entry.entry_id
+        and item.unique_id == logical_id
+    )
+    logical_entity = logical_entity_entry.entity_id
+    config_path = Path(hass.config.config_dir) / "automations.yaml"
+    original_config = "- id: unrelated\n  action: []\n"
+    config_path.write_text(original_config, encoding="utf-8")
+    plan = {
+        "status": "nothing_to_migrate",
+        "logical_device_id": logical_id,
+        "logical_device_name": "Unused lamp",
+        "logical_device_capabilities": [{
+            "id": logical_id,
+            "name": "Unused lamp",
+            "entity_id": logical_entity,
+            "sources": [{
+                "id": "light.unused_lamp",
+                "kind": "entity",
+                "role": "primary",
+                "device_id": None,
+                "ignored": False,
+            }],
+        }],
+        "dashboard_preexisting_sdm_references": [{
+            "entity_id": logical_entity,
+            "dashboard": "lovelace",
+            "location": "views[0].cards[0].entity",
+        }],
+        "ready": 0,
+        "total": 0,
+        "blocked": 0,
+        "scan_complete": True,
+        "unresolved_dynamic_references": 0,
+        "scan_errors": 0,
+        "writes_performed": 0,
+        "items": [],
+    }
+    storage = entry.runtime_data.storage
+    async with storage.migration_lock:
+        transaction = await _async_apply_yaml_migration_locked(hass, storage, plan)
+
+    assert transaction["status"] == "verified"
+    assert transaction["verification"]["success"] is True
+    assert transaction["verification"]["verification_scope"] == "logical_device_identity_snapshot_only"
+    assert transaction["verification"]["automations_reloaded"] is False
+    assert transaction["verification"]["written_files"] == []
+    assert transaction["scope"] == [f"@sdm-logical-device:{logical_id}"]
+    assert transaction["mappings"] == [{
+        "original_entity_id": "light.unused_lamp",
+        "sdm_entity_id": logical_entity,
+    }]
+    assert transaction["metadata"]["logical_device_snapshot_only"] is True
+    assert transaction["metadata"]["preexisting_sdm_dashboard_reference_count"] == 1
+    assert transaction["metadata"]["source_capability_snapshots"]["light.unused_lamp"]
+    snapshot_item = transaction["items"][0]
+    assert snapshot_item["kind"] == "logical_device_snapshot"
+    backup = storage.get_recovery_backup(snapshot_item["backup_id"])
+    assert backup and backup["integrity_valid"] is True
+    snapshot = json.loads(backup["payload"]["text"])
+    assert snapshot["logical_device_id"] == logical_id
+    assert snapshot["capabilities"][0]["entity_id"] == logical_entity
+    assert snapshot["preexisting_sdm_dashboard_references"] == [{
+        "entity_id": logical_entity,
+        "dashboard": "lovelace",
+        "location": "views[0].cards[0].entity",
+    }]
+    assert snapshot["capabilities"][0]["sources"][0]["entity_id"] == "light.unused_lamp"
+    assert snapshot["source_mappings"] == [{
+        "original_entity_id": "light.unused_lamp",
+        "sdm_entity_id": logical_entity,
+    }]
+    assert snapshot["source_capability_snapshots"]["light.unused_lamp"]["status"] == "available"
+    assert config_path.read_text(encoding="utf-8") == original_config
+
+    rolled_back = await async_rollback_yaml_migration(hass, storage, transaction["id"])
+    assert rolled_back["status"] == "rolled_back"
+    assert rolled_back["rollback_verification"]["success"] is True
+    assert rolled_back["rollback_verification"]["component_results"][0]["component"] == "logical_device_snapshot"
+    assert rolled_back["rollback_verification"]["component_results"][0]["status"] == "unchanged"
+    assert config_path.read_text(encoding="utf-8") == original_config
+
+
+async def test_apply_creates_recovery_transaction_for_complete_zero_reference_scan(
+    hass, hass_ws_client, monkeypatch
+):
+    """A zero-reference device is migrated through a durable identity snapshot."""
+    from .test_logical import _setup, _sub
+
+    entry = await _setup(hass, [_sub("Unused lamp", "light", "light.unused_lamp")])
+    applied = False
+
+    async def fake_overview(_hass, _entry, **_kwargs):
+        return {}
+
+    async def fake_plan(*_args, **_kwargs):
+        return ({
+            "status": "nothing_to_migrate",
+            "ready": 0,
+            "total": 0,
+            "blocked": 0,
+            "scan_complete": True,
+            "unresolved_dynamic_references": 0,
+            "invalid_skip_dynamic_reference_ids": [],
+            "scan_errors": 0,
+            "legacy_device_references_pending": 0,
+            "dashboard_scan_status": "complete",
+            "dashboard_blocked": 0,
+            "group_scan_complete": True,
+            "preexisting_sdm_reference_scan_complete": True,
+            "logical_device_name": "Unused lamp",
+            "logical_device_id": next(iter(entry.subentries)),
+            "logical_device_capabilities": [{
+                "id": next(iter(entry.subentries)),
+                "name": "Unused lamp",
+                "entity_id": "light.sdm_unused_lamp",
+                "sources": [{
+                    "id": "light.unused_lamp",
+                    "kind": "entity",
+                    "role": "primary",
+                    "device_id": None,
+                    "ignored": False,
+                }],
+            }],
+        }, [])
+
+    async def fake_apply(_hass, passed_storage, plan, **_kwargs):
+        nonlocal applied
+        applied = True
+        assert passed_storage.migration_lock.locked()
+        assert plan["logical_device_capabilities"]
+        return {
+            "id": "zero-reference-transaction",
+            "status": "verified",
+            "changed_items": 0,
+        }
+
+    monkeypatch.setattr(yaml_api, "async_build_overview", fake_overview)
+    monkeypatch.setattr(yaml_api, "_async_device_migration_plan", fake_plan)
+    monkeypatch.setattr(yaml_api, "_async_apply_yaml_migration_locked", fake_apply)
+
+    client = await hass_ws_client(hass)
+    await client.send_json({
+        "id": 1,
+        "type": "smart_device_manager/yaml_migration_apply_device",
+        "logical_id": next(iter(entry.subentries)),
+    })
+    response = await client.receive_json()
+    result = response["result"]
+
+    assert result["success"] is True
+    assert result["status"] == "verified"
+    assert result["no_op"] is True
+    assert result["changed_items"] == 0
+    assert result["transaction_id"] == "zero-reference-transaction"
+    assert applied is True
+
+
+async def test_apply_creates_recovery_transaction_for_preexisting_sdm_only_references(
+    hass, hass_ws_client, monkeypatch
+):
+    """Existing SDM device targets are not a zero-reference no-op."""
+    from .test_logical import _setup, _sub
+
+    entry = await _setup(hass, [_sub("Garage light", "light", "light.garage")])
+    observed = {}
+
+    async def fake_overview(_hass, _entry, **_kwargs):
+        return {}
+
+    async def fake_plan(*_args, **_kwargs):
+        return ({
+            "status": "nothing_to_migrate",
+            "ready": 0,
+            "total": 0,
+            "blocked": 0,
+            "scan_complete": True,
+            "unresolved_dynamic_references": 0,
+            "invalid_skip_dynamic_reference_ids": [],
+            "scan_errors": 0,
+            "legacy_device_references_pending": 0,
+            "dashboard_scan_status": "complete",
+            "dashboard_blocked": 0,
+            "group_scan_complete": True,
+            "preexisting_sdm_reference_scan_complete": True,
+            "preexisting_sdm_reference_count": 1,
+            "preexisting_sdm_device_references": [{
+                "path": "automations.yaml",
+                "field": "[0].actions[0].device_id",
+                "device_id": "sdm-device-garage-switches",
+                "restore_device_id": "physical-garage-switches",
+                "status": "already_sdm_target",
+            }],
+            "logical_device_name": "Garage light",
+        }, [])
+
+    async def fake_apply(_hass, passed_storage, plan, **_kwargs):
+        observed["apply_called"] = True
+        observed["lock_held"] = passed_storage.migration_lock.locked()
+        observed["preexisting"] = plan["preexisting_sdm_device_references"]
+        return {"id": "preexisting-transaction", "status": "verified", "changed_items": 0}
+
+    monkeypatch.setattr(yaml_api, "async_build_overview", fake_overview)
+    monkeypatch.setattr(yaml_api, "_async_device_migration_plan", fake_plan)
+    monkeypatch.setattr(yaml_api, "_async_apply_yaml_migration_locked", fake_apply)
+
+    client = await hass_ws_client(hass)
+    await client.send_json({
+        "id": 1,
+        "type": "smart_device_manager/yaml_migration_apply_device",
+        "logical_id": next(iter(entry.subentries)),
+    })
+    response = await client.receive_json()
+    result = response["result"]
+
+    assert result["success"] is True
+    assert result["no_op"] is True
+    assert result["transaction_id"] == "preexisting-transaction"
+    assert observed["apply_called"] is True
+    assert observed["lock_held"] is True
+    assert observed["preexisting"][0]["restore_device_id"] == "physical-garage-switches"
+
+
+def test_preexisting_sdm_only_snapshot_is_recovery_only_and_unchanged(tmp_path):
+    from custom_components.smart_device_manager.core.migration_execution import (
+        _prepare_preexisting_sdm_reference_snapshots,
+    )
+
+    original = (
+        "- id: garage-light\n"
+        "  actions:\n"
+        "    - device_id: sdm-device-garage-switches\n"
+    )
+    path = tmp_path / "automations.yaml"
+    path.write_text(original, encoding="utf-8")
+
+    snapshots = _prepare_preexisting_sdm_reference_snapshots(
+        str(tmp_path),
+        [{
+            "path": "automations.yaml",
+            "status": "already_sdm_target",
+        }],
+        set(),
+    )
+
+    assert len(snapshots) == 1
+    assert snapshots[0]["recovery_only"] is True
+    assert snapshots[0]["original_text"] == original
+    assert snapshots[0]["migrated_text"] == original
+    assert snapshots[0]["original_sha256"] == snapshots[0]["migrated_sha256"]
+    assert path.read_text(encoding="utf-8") == original
+
+
 async def test_apply_rejects_unresolved_legacy_device_references(
     hass, hass_ws_client, monkeypatch
 ):
@@ -1103,7 +1383,7 @@ async def test_replacement_apply_waits_for_shared_migration_lock(
     "unsafe_change",
     [
         {"status": "review_required"},
-        {"ready": 0},
+        {"ready": 0, "total": 1},
         {"blocked": 1},
         {"scan_complete": False},
         {"unresolved_dynamic_references": 1},
@@ -2483,3 +2763,160 @@ def test_device_id_action_recognizes_existing_sdm_device_targets_without_remigra
 def test_rollback_source_change_status(mappings, inventory, expected):
     """Only a complete live match to the original source suppresses the mode choice."""
     assert yaml_api._rollback_source_change_status(mappings, inventory) == expected
+
+
+async def test_preexisting_sdm_device_targets_are_resolved_without_overview_annotations(
+    hass, monkeypatch,
+):
+    """Two distinct existing SDM switch devices are captured without overview metadata."""
+    from homeassistant.helpers import entity_registry as er
+
+    from .test_logical import _setup, _sub
+
+    hass.states.async_set("switch.garage_physical_washer", "on")
+    hass.states.async_set("switch.garage_physical_gate", "off")
+    entry = await _setup(
+        hass,
+        [
+            _sub("Garage switch washer", "switch", "switch.garage_physical_washer"),
+            _sub("Garage switch gate", "switch", "switch.garage_physical_gate"),
+        ],
+    )
+    registry = er.async_get(hass)
+    entity_entries = {
+        item.unique_id: item
+        for item in registry.entities.values()
+        if item.platform == yaml_api.DOMAIN
+        and item.config_entry_id == entry.entry_id
+    }
+    logical_ids = list(entry.subentries)
+    assert len(logical_ids) == 2
+    logical_devices = []
+    references = []
+    for index, (logical_id, source_entity_id, physical_device_id) in enumerate((
+        (logical_ids[0], "switch.garage_physical_washer", "physical-garage-washer"),
+        (logical_ids[1], "switch.garage_physical_gate", "physical-garage-gate"),
+    )):
+        entity_entry = entity_entries[logical_id]
+        assert entity_entry.device_id
+        logical_devices.append({
+            "id": logical_id,
+            "name": f"Garage switch {index + 1}",
+            "entity_id": entity_entry.entity_id,
+            "sources": [{
+                "id": source_entity_id,
+                "kind": "entity",
+                "role": "primary",
+                "device_id": physical_device_id,
+            }],
+        })
+        references.append({
+            "device_id": entity_entry.device_id,
+            "path": "automations.yaml",
+            "line": index + 1,
+            "field": f"automations[{index}].actions[0].device_id",
+            "start_index": index * 100,
+            "end_index": index * 100 + 36,
+            "style": None,
+            "tag": None,
+        })
+
+    items, remaining, pending, preexisting = yaml_api._device_id_migration_items(
+        hass,
+        references,
+        logical_devices,
+        set(logical_ids),
+        None,
+    )
+
+    assert items == []
+    assert remaining == []
+    assert pending == 0
+    assert len(preexisting) == 2
+    assert all(item["status"] == "already_sdm_target" for item in preexisting)
+    assert [item["restore_device_id"] for item in preexisting] == [
+        "physical-garage-washer",
+        "physical-garage-gate",
+    ]
+    assert [item["device_id"] for item in preexisting] == [
+        references[0]["device_id"],
+        references[1]["device_id"],
+    ]
+
+    # Exercise the complete planner path as well: neither reference carries
+    # the optional overview sdm_target_matches annotation.
+    async def fake_dashboard(*_args, **_kwargs):
+        return {
+            "scan_status": "complete",
+            "items": [],
+            "ready": 0,
+            "total": 0,
+            "selected_reference_ids": [],
+            "skipped_references": [],
+            "blocked": 0,
+            "scan_issues": [],
+            "changes": [],
+        }
+
+    monkeypatch.setattr(
+        yaml_api, "async_prepare_dashboard_storage_changes", fake_dashboard
+    )
+    monkeypatch.setattr(
+        yaml_api,
+        "build_ui_group_migration_plan_for_sources",
+        lambda *_args, **_kwargs: {
+            "items": [],
+            "ready": 0,
+            "blocked": 0,
+            "excluded": 0,
+            "scan_complete": True,
+            "total": 0,
+            "selected_reference_ids": [],
+            "selected_reference_count": 0,
+            "skipped_references": [],
+        },
+    )
+    logical_devices[0]["parent_id"] = logical_ids[0]
+    logical_devices[0]["parent_name"] = "Garage lighting"
+    logical_devices[1]["parent_id"] = logical_ids[0]
+    logical_devices[1]["parent_name"] = "Garage lighting"
+    overview = {
+        "logical_devices": logical_devices,
+        "configuration_discovery": {
+            "yaml_entity_references": {
+                "scan_status": "complete",
+                "references": [],
+                "source_spans": [],
+                "device_references": references,
+                "entity_registry_references": [],
+                "dynamic_fields": [],
+                "template_fields": [],
+                "errors": [],
+            },
+        },
+        "dashboard_entity_references": {
+            "scan_status": "complete",
+            "references": [],
+            "dynamic_references": [],
+            "skipped": [],
+        },
+        "ui_group_helpers": {
+            "scan_status": "complete",
+            "items": [],
+            "excluded_config_entry_ids": [],
+        },
+    }
+
+    plan, dashboard_changes = await yaml_api._async_device_migration_plan(
+        hass,
+        overview,
+        logical_ids[0],
+        dashboard_inventory_is_fresh=True,
+    )
+
+    assert dashboard_changes == []
+    assert plan["status"] == "nothing_to_migrate"
+    assert plan["ready"] == 0
+    assert plan["total"] == 0
+    assert plan["preexisting_sdm_reference_count"] == 2
+    assert len(plan["preexisting_sdm_device_references"]) == 2
