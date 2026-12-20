@@ -64,6 +64,49 @@ async def test_fresh_dashboard_inventory_is_reused_without_a_second_scan(
     assert result["items"] == []
 
 
+async def test_existing_sdm_dashboard_reference_is_reported_but_not_remigrated(
+    hass,
+):
+    """Dashboard cards already targeting SDM stay unchanged and visible in the plan."""
+    from types import SimpleNamespace
+
+    from homeassistant.components.lovelace.const import LOVELACE_DATA
+
+    hass.data[LOVELACE_DATA] = SimpleNamespace(dashboards={})
+    reference = _reference(
+        "cover.sdm_cover",
+        "views[0].cards[0].entity",
+    )
+    result = await async_prepare_dashboard_storage_changes(
+        hass,
+        {
+            "scan_status": "complete",
+            "references": [reference],
+            "dynamic_references": [],
+            "skipped": [],
+        },
+        [{
+            "id": "logical-cover",
+            "entity_id": "cover.sdm_cover",
+            "sources": [{
+                "kind": "entity",
+                "id": "cover.physical",
+                "role": "primary",
+                "ignored": False,
+            }],
+        }],
+        logical_device_ids={"logical-cover"},
+        inventory_is_fresh=True,
+    )
+
+    assert result["scan_status"] == "complete"
+    assert result["status"] == "nothing_to_migrate"
+    assert result["ready"] == 0
+    assert result["items"] == []
+    assert result["changes"] == []
+    assert result["preexisting_sdm_references"] == [reference]
+
+
 def test_rewrites_only_exact_supported_entity_fields():
     config = {
         "views": [{
@@ -129,6 +172,59 @@ def test_embedded_template_reference_blocks_entire_dashboard():
     assert result["blocked"] == 1
     assert result["migrated_config"] is None
     assert config["views"][0]["cards"][0]["entity"] == "cover.physical"
+
+
+def test_static_template_references_replace_only_proven_spans():
+    template = "{% set eid = 'cover.physical' %}  {{ states(eid) }} / {{ is_state('cover.other', 'on') }}"
+    config = {"views": [{"cards": [{"type": "markdown", "content": template}]}]}
+    first = template.index("cover.physical")
+    second = template.index("cover.other")
+    references = [
+        _reference("cover.physical", "views[0].cards[0].content", in_code=True,
+                   template_static=True, template_start=first,
+                   template_end=first + len("cover.physical")),
+        _reference("cover.other", "views[0].cards[0].content", in_code=True,
+                   template_static=True, template_start=second,
+                   template_end=second + len("cover.other")),
+    ]
+    result = build_dashboard_config_migration(
+        config, references,
+        {"cover.physical": "cover.sdm_physical", "cover.other": "cover.sdm_other"},
+    )
+    assert result["status"] == "ready_for_review"
+    assert result["migrated_config"]["views"][0]["cards"][0]["content"] == (
+        "{% set eid = 'cover.sdm_physical' %}  {{ states(eid) }} / "
+        "{{ is_state('cover.sdm_other', 'on') }}"
+    )
+    assert config["views"][0]["cards"][0]["content"] == template
+
+
+def test_yaml_template_patch_preserves_all_non_entity_template_text():
+    template = "{{ states('cover.physical') }}  {{ now() }}"
+    yaml_text = f"views:\n  - cards:\n      - type: markdown\n        content: \"{template}\"\n"
+    start = template.index("cover.physical")
+    migrated = dashboard_migration._prepare_yaml_dashboard_text(
+        yaml_text,
+        [_reference(
+            "cover.physical", "views[0].cards[0].content", in_code=True,
+            template_static=True, template_start=start,
+            template_end=start + len("cover.physical"),
+        )],
+        {"cover.physical": "cover.sdm_physical"},
+    )
+    assert migrated == yaml_text.replace("cover.physical", "cover.sdm_physical")
+
+
+def test_unresolved_template_reference_is_never_treated_as_safe():
+    config = {"views": [{"cards": [{"content": "{{ states(entity_name) }}"}]}]}
+    result = build_dashboard_config_migration(
+        config,
+        [_reference("cover.physical", "views[0].cards[0].content", in_code=True)],
+        {"cover.physical": "cover.sdm_physical"},
+    )
+    assert result["status"] == "review_required"
+    assert result["items"][0]["status"] == "blocked"
+    assert result["migrated_config"] is None
 
 
 def test_unknown_dashboard_field_blocks_instead_of_text_replacement():
@@ -641,7 +737,7 @@ async def test_unresolved_dashboard_template_blocks_device_migration(hass):
                     "title": "Overzicht",
                     "cards": [{
                         "type": "markdown",
-                        "content": "{{ states('cover.physical') }}",
+                        "content": "{{ states('cover.' ~ object_name) }}",
                     }],
                 }],
             }
@@ -844,10 +940,7 @@ async def test_unrelated_dynamic_dashboard_reference_does_not_block_device(hass)
         dashboards={None: Dashboard()}
     )
     inventory = await async_discover_dashboard_entity_references(hass)
-    assert len(inventory["dynamic_references"]) == 1
-    assert inventory["dynamic_references"][0]["entity_ids"] == [
-        "light.other_room"
-    ]
+    assert inventory["dynamic_references"] == []
 
     devices = [{
         "id": "logical-cover-unrelated-dynamic",
@@ -866,6 +959,287 @@ async def test_unrelated_dynamic_dashboard_reference_does_not_block_device(hass)
     assert prepared["status"] == "nothing_to_migrate"
     assert prepared["blocked"] == 0
     assert prepared["changes"] == []
+
+
+def test_static_template_migration_accepts_card_mod_dollar_selector():
+    from custom_components.smart_device_manager.core.dashboard_migration import (
+        build_dashboard_config_migration,
+    )
+
+    template = "{% set entity = 'sensor.source' %} {{ states(entity) }}"
+    config = {"views": [{"cards": [{
+        "type": "custom:mushroom-fan-card",
+        "entity": "sensor.source",
+        "card_mod": {"style": {"mushroom-shape-icon$": template}},
+    }]}]}
+    location = "views[0].cards[0].card_mod.style.mushroom-shape-icon$"
+    result = build_dashboard_config_migration(
+        config,
+        [{
+            "entity_id": "sensor.source",
+            "location": location,
+            "in_code": True,
+            "template_static": True,
+            "template_start": template.index("sensor.source"),
+            "template_end": template.index("sensor.source") + len("sensor.source"),
+        }],
+        {"sensor.source": "sensor.target"},
+    )
+
+    assert result["ready"] == 1
+    assert result["blocked"] == 0
+    assert result["migrated_config"]["views"][0]["cards"][0]["card_mod"][
+        "style"
+    ]["mushroom-shape-icon$"] == template.replace("sensor.source", "sensor.target")
+
+
+def test_full_mushroom_fixture_rewrites_only_proven_entity_ids():
+    from copy import deepcopy
+    from pathlib import Path
+
+    import yaml
+
+    from custom_components.smart_device_manager.dashboards import (
+        _discover_dashboard_config_references,
+    )
+
+    card = yaml.safe_load(
+        (Path(__file__).parent / "fixtures/dashboard_mushroom_entity_card.yaml")
+        .read_text(encoding="utf-8")
+    )
+    config = {"views": [{"title": "Airco", "cards": [card]}]}
+    references, dynamic, truncated = _discover_dashboard_config_references(
+        config, None, "Airco", "storage", 100
+    )
+    assert not truncated
+    assert dynamic == []
+
+    # switch.plug_6_local is an example ID from the source card, not a
+    # real entity or a source of the airco meter. Leave it untouched.
+    source_to_target = {
+        "sensor.airco_meter_power": "sensor.sdm_airco_meter_power",
+    }
+    migration_references = [
+        {
+            **reference,
+            "location": f"views[{reference['view_index']}].{reference['location']}",
+        }
+        for reference in references
+        if reference["entity_id"] in source_to_target
+    ]
+    result = build_dashboard_config_migration(
+        config, migration_references, source_to_target
+    )
+
+    assert result["status"] == "ready_for_review"
+    assert result["blocked"] == 0
+    assert result["ready"] == len(migration_references) == 2
+    migrated = result["migrated_config"]
+    original_template = card["card_mod"]["style"]["mushroom-shape-icon$"]
+    migrated_card = migrated["views"][0]["cards"][0]
+    assert migrated_card["entity"] == "sensor.sdm_airco_meter_power"
+    assert migrated_card["card_mod"]["style"]["mushroom-shape-icon$"] == (
+        original_template.replace(
+            "'sensor.airco_meter_power'", "'sensor.sdm_airco_meter_power'"
+        )
+    )
+    assert "switch.plug_6_local" in migrated_card["card_mod"]["style"][
+        "mushroom-shape-icon$"
+    ]
+    expected_config = deepcopy(config)
+    expected_card = expected_config["views"][0]["cards"][0]
+    expected_card["entity"] = "sensor.sdm_airco_meter_power"
+    expected_card["card_mod"]["style"]["mushroom-shape-icon$"] = (
+        original_template.replace(
+            "'sensor.airco_meter_power'", "'sensor.sdm_airco_meter_power'"
+        )
+    )
+    assert migrated == expected_config
+    assert "config.icon_color" in migrated_card["card_mod"]["style"][
+        "mushroom-shape-icon$"
+    ]
+    assert config == {"views": [{"title": "Airco", "cards": [deepcopy(card)]}]}
+
+
+def test_airco_meter_migration_keeps_tessa_airco_meter_separate():
+    from custom_components.smart_device_manager.dashboards import (
+        _discover_dashboard_config_references,
+    )
+
+    config = {
+        "views": [{
+            "title": "Airco",
+            "cards": [
+                {"type": "tile", "entity": "sensor.airco_meter_power"},
+                {"type": "tile", "entity": "sensor.airco_tessa_en_danira_power"},
+            ],
+        }],
+    }
+    references, dynamic, truncated = _discover_dashboard_config_references(
+        config, None, "Airco", "storage", 100
+    )
+    assert dynamic == []
+    assert not truncated
+    source_to_target = {
+        "sensor.airco_meter_power": "sensor.sdm_airco_meter_verbruik_airco_living",
+    }
+    migration_references = [
+        {
+            **reference,
+            "location": f"views[{reference['view_index']}].{reference['location']}",
+        }
+        for reference in references
+        if reference["entity_id"] in source_to_target
+    ]
+
+    result = build_dashboard_config_migration(
+        config, migration_references, source_to_target
+    )
+
+    cards = result["migrated_config"]["views"][0]["cards"]
+    assert cards[0]["entity"] == "sensor.sdm_airco_meter_verbruik_airco_living"
+    assert cards[1]["entity"] == "sensor.airco_tessa_en_danira_power"
+    assert result["blocked"] == 0
+
+
+def test_static_jinja_reference_follows_multilevel_aliases_and_duplicates():
+    from custom_components.smart_device_manager.dashboards import (
+        _static_jinja_entity_references,
+    )
+
+    template = """{% set source_id = 'sensor.shared_source' %}
+{% set first_alias = source_id %}
+{% set second_alias = first_alias %}
+{{ states(second_alias) }} {{ is_state(source_id, 'on') }}
+{{ state_attr('sensor.shared_source', 'value') }}"""
+    references, unresolved = _static_jinja_entity_references(template, None)
+
+    assert not unresolved
+    assert {entity_id for entity_id, _start, _end in references} == {
+        "sensor.shared_source",
+    }
+    assert all(
+        template[start:end] == entity_id
+        for entity_id, start, end in references
+    )
+    assert len({(start, end) for _entity_id, start, end in references}) == 2
+
+
+async def test_full_mushroom_card_migration_rolls_back_exact_original_card(hass):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import yaml
+
+    from homeassistant.components.lovelace.const import LOVELACE_DATA
+    from homeassistant.components.lovelace.dashboard import LovelaceStorage
+
+    from custom_components.smart_device_manager.core.dashboard_migration import (
+        _prepare_storage_envelope,
+        async_prepare_dashboard_storage_changes,
+    )
+    from custom_components.smart_device_manager.core.migration_execution import (
+        async_apply_yaml_migration,
+        async_rollback_yaml_migration,
+    )
+    from custom_components.smart_device_manager.core.storage import SDMStorage
+    from custom_components.smart_device_manager.dashboards import (
+        async_discover_dashboard_entity_references,
+    )
+
+    fixture_path = Path(__file__).parent / "fixtures/dashboard_mushroom_entity_card.yaml"
+    fixture_text = fixture_path.read_text(encoding="utf-8")
+    card = yaml.safe_load(fixture_text)
+    original_template = card["card_mod"]["style"]["mushroom-shape-icon$"]
+    original_config = {"views": [{"title": "Airco", "cards": [card]}]}
+
+    dashboard = LovelaceStorage(hass, None)
+    store = dashboard._store
+    envelope = {
+        "version": store.version,
+        "minor_version": store.minor_version,
+        "key": store.key,
+        "data": {"config": original_config},
+    }
+    _save_mode, serialized = _prepare_storage_envelope(store, envelope)
+    storage_path = Path(store.path)
+    storage_path.parent.mkdir(parents=True, exist_ok=True)
+    storage_path.write_text(
+        serialized if isinstance(serialized, str) else serialized.decode("utf-8"),
+        encoding="utf-8",
+    )
+    dashboard._data = {"config": original_config}
+    hass.data[LOVELACE_DATA] = SimpleNamespace(dashboards={None: dashboard})
+
+    inventory = await async_discover_dashboard_entity_references(hass)
+    assert inventory["dynamic_references"] == []
+    logical_devices = [
+        {
+            "id": "logical-airco-power",
+            "name": "Airco power",
+            "entity_id": "sensor.sdm_airco_meter_power",
+            "sources": [{"kind": "entity", "id": "sensor.airco_meter_power"}],
+        },
+        {
+            "id": "logical-airco-switch",
+            "name": "Airco switch",
+            "entity_id": "switch.sdm_plug_6_local",
+            "sources": [{"kind": "entity", "id": "switch.plug_6_local"}],
+        },
+    ]
+    prepared = await async_prepare_dashboard_storage_changes(
+        hass,
+        inventory,
+        logical_devices,
+        "logical-airco-power",
+        inventory_is_fresh=True,
+    )
+    assert prepared["status"] == "ready_for_review"
+    # The physical power sensor is migrated, but the alternate switch source
+    # belongs to another logical device and must remain untouched.
+    assert prepared["ready"] == 2
+    assert prepared["blocked"] == 0
+
+    storage = SDMStorage(hass)
+    await storage.async_load()
+    plan = {
+        "status": "ready_for_review",
+        "scan_complete": True,
+        "blocked": 0,
+        "unresolved_dynamic_references": 0,
+        "scan_errors": 0,
+        "ready": prepared["ready"],
+        "writes_performed": 0,
+        "items": [],
+        "logical_device_id": "logical-airco-power",
+        "logical_device_name": "Airco power",
+    }
+    transaction = await async_apply_yaml_migration(
+        hass,
+        storage,
+        plan,
+        include_dashboards=True,
+        dashboard_changes=prepared["changes"],
+    )
+    assert transaction["status"] == "verified"
+    migrated_config = await dashboard.async_load(False)
+    migrated_card = migrated_config["views"][0]["cards"][0]
+    assert migrated_card["entity"] == "sensor.sdm_airco_meter_power"
+    migrated_template = migrated_card["card_mod"]["style"]["mushroom-shape-icon$"]
+    assert "'sensor.sdm_airco_meter_power'" in migrated_template
+    assert "'switch.plug_6_local'" in migrated_template
+    assert "'switch.sdm_plug_6_local'" not in migrated_template
+    assert "config.icon_color" in migrated_template
+
+    rolled_back = await async_rollback_yaml_migration(
+        hass, storage, transaction["id"]
+    )
+    assert rolled_back["status"] == "rolled_back"
+    restored_config = await dashboard.async_load(False)
+    assert restored_config == original_config
+    assert restored_config["views"][0]["cards"][0]["card_mod"]["style"][
+        "mushroom-shape-icon$"
+    ] == original_template
 
 
 
@@ -1387,3 +1761,431 @@ async def test_partial_dashboard_scan_keeps_verified_dashboard_references_select
     )
     store_path.unlink(missing_ok=True)
 
+
+
+async def test_bounded_dynamic_dashboard_scope_ignores_unrelated_source(
+    hass, monkeypatch
+):
+    """A fully inspected integration scope must not block an unrelated source."""
+    from types import SimpleNamespace
+
+    from homeassistant.components.lovelace.const import LOVELACE_DATA
+
+    from custom_components.smart_device_manager.core import dashboard_migration
+
+    hass.data[LOVELACE_DATA] = SimpleNamespace(dashboards={})
+    monkeypatch.setattr(
+        dashboard_migration,
+        "integration_scope_entity_ids",
+        lambda _hass, _domain: ({"sensor.choreops_helper"}, True),
+    )
+    inventory = {
+        "scan_status": "complete",
+        "references": [],
+        "dynamic_references": [{
+            "entity_ids": [],
+            "bounded_integration_domains": ["choreops"],
+            "unbounded": False,
+            "dashboard": "chore-ops",
+            "location": "views[0].cards[0].filter.template",
+        }],
+    }
+    devices = [{
+        "id": "logical-sensor-unrelated",
+        "name": "Sensor",
+        "entity_id": "sensor.sdm_sensor",
+        "sources": [{"kind": "entity", "id": "sensor.physical", "ignored": False}],
+    }]
+
+    result = await dashboard_migration.async_prepare_dashboard_storage_changes(
+        hass, inventory, devices, "logical-sensor-unrelated", inventory_is_fresh=True
+    )
+
+    assert result["status"] == "nothing_to_migrate"
+    assert result["blocked"] == 0
+
+
+async def test_bounded_dynamic_dashboard_scope_uses_selected_helper_filters(
+    hass, monkeypatch
+):
+    """Unrelated ChoreOps helpers must not contaminate a card's bounded scope."""
+    from types import SimpleNamespace
+
+    from homeassistant.components.lovelace.const import LOVELACE_DATA
+
+    from custom_components.smart_device_manager.core import dashboard_migration
+
+    hass.data[LOVELACE_DATA] = SimpleNamespace(dashboards={})
+    observed_filters = []
+
+    def resolve_scope(
+        _hass, domain, *, root_attribute_filters=None, root_entity_domain=None
+    ):
+        assert domain == "choreops"
+        observed_filters.append((root_attribute_filters, root_entity_domain))
+        return {"sensor.choreops_david_helper", "sensor.david_chores"}, True
+
+    monkeypatch.setattr(
+        dashboard_migration,
+        "integration_scope_entity_ids",
+        resolve_scope,
+    )
+    inventory = {
+        "scan_status": "complete",
+        "references": [],
+        "dynamic_references": [{
+            "entity_ids": [],
+            "bounded_integration_domains": ["choreops"],
+            "bounded_integration_scopes": [{
+                "domain": "choreops",
+                "root_entity_domain": "sensor",
+                "root_attribute_filters": {
+                    "purpose": "purpose_dashboard_helper",
+                    "dashboard_lookup_key": "entry:demo_user",
+                },
+            }],
+            "unbounded": False,
+            "dashboard": "chore-ops",
+            "location": "views[0].cards[0].filter.template",
+        }],
+    }
+    devices = [{
+        "id": "logical-airco",
+        "name": "Airco meter",
+        "entity_id": "sensor.sdm_airco_meter",
+        "sources": [{
+            "kind": "entity",
+            "id": "sensor.airco_meter_power",
+            "ignored": False,
+        }],
+    }]
+
+    result = await dashboard_migration.async_prepare_dashboard_storage_changes(
+        hass, inventory, devices, "logical-airco", inventory_is_fresh=True
+    )
+
+    assert observed_filters == [(
+        {
+            "purpose": "purpose_dashboard_helper",
+            "dashboard_lookup_key": "entry:demo_user",
+        },
+        "sensor",
+    )]
+    assert result["status"] == "nothing_to_migrate"
+    assert result["blocked"] == 0
+
+
+async def test_bounded_dynamic_dashboard_scope_blocks_matching_nested_source(
+    hass, monkeypatch
+):
+    """Entity IDs found in a bounded scope's live attributes remain possible references."""
+    from types import SimpleNamespace
+
+    from homeassistant.components.lovelace.const import LOVELACE_DATA
+
+    from custom_components.smart_device_manager.core import dashboard_migration
+
+    hass.data[LOVELACE_DATA] = SimpleNamespace(dashboards={})
+    monkeypatch.setattr(
+        dashboard_migration,
+        "integration_scope_entity_ids",
+        lambda _hass, _domain: (
+            {"sensor.choreops_helper", "sensor.nested_helper", "sensor.physical"},
+            True,
+        ),
+    )
+    inventory = {
+        "scan_status": "complete",
+        "references": [],
+        "dynamic_references": [{
+            "entity_ids": [],
+            "bounded_integration_domains": ["choreops"],
+            "unbounded": False,
+            "dashboard": "chore-ops",
+            "location": "views[0].cards[0].filter.template",
+        }],
+    }
+    devices = [{
+        "id": "logical-sensor-matching",
+        "name": "Sensor",
+        "entity_id": "sensor.sdm_sensor",
+        "sources": [{"kind": "entity", "id": "sensor.physical", "ignored": False}],
+    }]
+
+    result = await dashboard_migration.async_prepare_dashboard_storage_changes(
+        hass, inventory, devices, "logical-sensor-matching", inventory_is_fresh=True
+    )
+
+    assert result["status"] == "review_required"
+    assert result["blocked"] == 1
+    assert result["items"][0]["reason"] == "dashboard_dynamic_reference_not_reviewed"
+
+
+async def test_bounded_dynamic_dashboard_scope_fails_closed_when_incomplete(
+    hass, monkeypatch
+):
+    """An unavailable or truncated live scope must remain a migration blocker."""
+    from types import SimpleNamespace
+
+    from homeassistant.components.lovelace.const import LOVELACE_DATA
+
+    from custom_components.smart_device_manager.core import dashboard_migration
+
+    hass.data[LOVELACE_DATA] = SimpleNamespace(dashboards={})
+    monkeypatch.setattr(
+        dashboard_migration,
+        "integration_scope_entity_ids",
+        lambda _hass, _domain: (set(), False),
+    )
+    inventory = {
+        "scan_status": "complete",
+        "references": [],
+        "dynamic_references": [{
+            "entity_ids": [],
+            "bounded_integration_domains": ["choreops"],
+            "unbounded": False,
+            "dashboard": "chore-ops",
+            "location": "views[0].cards[0].filter.template",
+        }],
+    }
+    devices = [{
+        "id": "logical-sensor-incomplete",
+        "name": "Sensor",
+        "entity_id": "sensor.sdm_sensor",
+        "sources": [{"kind": "entity", "id": "sensor.physical", "ignored": False}],
+    }]
+
+    result = await dashboard_migration.async_prepare_dashboard_storage_changes(
+        hass, inventory, devices, "logical-sensor-incomplete", inventory_is_fresh=True
+    )
+
+    assert result["status"] == "review_required"
+    assert result["blocked"] == 1
+
+
+async def test_opaque_dynamic_lookup_blocks_even_with_unrelated_explicit_ids(
+    hass, monkeypatch
+):
+    """Opaque lookups remain global blockers even when another literal ID is known."""
+    from types import SimpleNamespace
+
+    from homeassistant.components.lovelace.const import LOVELACE_DATA
+
+    from custom_components.smart_device_manager.core import dashboard_migration
+
+    hass.data[LOVELACE_DATA] = SimpleNamespace(dashboards={})
+    inventory = {
+        "scan_status": "complete",
+        "references": [],
+        "dynamic_references": [{
+            "entity_ids": ["sensor.other"],
+            "bounded_integration_domains": [],
+            "unbounded": False,
+            "opaque_lookup": True,
+            "dashboard": "mixed-dynamic",
+            "location": "views[0].cards[0].content",
+        }],
+    }
+    devices = [{
+        "id": "logical-sensor-opaque",
+        "name": "Sensor",
+        "entity_id": "sensor.sdm_sensor",
+        "sources": [{"kind": "entity", "id": "sensor.physical", "ignored": False}],
+    }]
+
+    result = await dashboard_migration.async_prepare_dashboard_storage_changes(
+        hass, inventory, devices, "logical-sensor-opaque", inventory_is_fresh=True
+    )
+
+    assert result["status"] == "review_required"
+    assert result["blocked"] == 1
+
+async def test_safe_dashboard_references_remain_visible_when_dynamic_scope_blocks(
+    hass, monkeypatch
+):
+    """Show exact safe references, but prepare no writes while dynamic blockers remain."""
+    from types import SimpleNamespace
+
+    from homeassistant.components.lovelace.const import LOVELACE_DATA
+
+    from custom_components.smart_device_manager.core import dashboard_migration
+
+    config = {
+        "views": [{
+            "title": "Elektriciteitsmeters",
+            "cards": [{
+                "type": "custom:mushroom-entity-card",
+                "entity": "sensor.physical",
+            }],
+        }],
+    }
+
+    class Dashboard:
+        mode = "storage"
+        config = {"title": "Example Dashboard"}
+
+        async def async_load(self, _force=False):
+            return config
+
+    hass.data[LOVELACE_DATA] = SimpleNamespace(dashboards={"example-dashboard": Dashboard()})
+    monkeypatch.setattr(
+        dashboard_migration,
+        "integration_scope_entity_ids",
+        lambda _hass, _domain: ({"sensor.physical", "sensor.choreops_helper"}, True),
+    )
+    inventory = {
+        "scan_status": "complete",
+        "references": [{
+            "entity_id": "sensor.physical",
+            "dashboard": "example-dashboard",
+            "dashboard_title": "Example Dashboard",
+            "mode": "storage",
+            "view_index": 0,
+            "view_title": "Elektriciteitsmeters",
+            "card_type": "custom:mushroom-entity-card",
+            "location": "views[0].cards[0].entity",
+            "in_code": False,
+        }],
+        "dynamic_references": [{
+            "entity_ids": [],
+            "bounded_integration_domains": ["choreops"],
+            "unbounded": False,
+            "dashboard": "example-dashboard",
+            "location": "views[0].cards[1].filter.template",
+        }],
+    }
+    devices = [{
+        "id": "logical-airco-meter",
+        "name": "Airco meter",
+        "entity_id": "sensor.sdm_airco_meter",
+        "sources": [{
+            "kind": "entity",
+            "id": "sensor.physical",
+            "ignored": False,
+        }],
+    }]
+
+    result = await dashboard_migration.async_prepare_dashboard_storage_changes(
+        hass,
+        inventory,
+        devices,
+        "logical-airco-meter",
+        inventory_is_fresh=True,
+    )
+
+    assert result["status"] == "review_required"
+    assert result["ready"] == 1
+    assert result["blocked"] == 1
+    assert result["changes"] == []
+    safe_items = [
+        item for item in result["items"] if item.get("entity_id") == "sensor.physical"
+    ]
+    blocked_items = [
+        item for item in result["items"]
+        if item.get("reason") == "dashboard_dynamic_reference_not_reviewed"
+    ]
+    assert len(safe_items) == 1
+    assert safe_items[0]["status"] == "ready"
+    assert safe_items[0]["target_entity_id"] == "sensor.sdm_airco_meter"
+    assert len(blocked_items) == 1
+
+
+
+async def test_full_mushroom_card_refs_remain_visible_beside_choreops_blocker(
+    hass, monkeypatch
+):
+    """The real card stays selectable while a relevant ChoreOps scope blocks writes."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import yaml
+
+    from homeassistant.components.lovelace.const import LOVELACE_DATA
+
+    from custom_components.smart_device_manager.core import dashboard_migration
+    from custom_components.smart_device_manager.dashboards import (
+        async_discover_dashboard_entity_references,
+    )
+
+    fixture_path = Path(__file__).parent / "fixtures/dashboard_mushroom_entity_card.yaml"
+    card = yaml.safe_load(fixture_path.read_text(encoding="utf-8"))
+    config = {"views": [{"title": "Elektriciteitsmeters", "cards": [card]}]}
+
+    class Dashboard:
+        mode = "storage"
+        config = {"title": "Example Dashboard"}
+
+        async def async_load(self, _force=False):
+            return config
+
+    hass.data[LOVELACE_DATA] = SimpleNamespace(
+        dashboards={"example-dashboard": Dashboard()}
+    )
+    inventory = await async_discover_dashboard_entity_references(hass)
+    assert inventory["dynamic_references"] == []
+    inventory["dynamic_references"] = [{
+        "entity_ids": [],
+        "bounded_integration_domains": ["choreops"],
+        "unbounded": False,
+        "opaque_lookup": False,
+        "dashboard": "example-dashboard",
+        "dashboard_title": "Example Dashboard",
+        "location": "views[0].cards[0].filter.template",
+    }]
+    monkeypatch.setattr(
+        dashboard_migration,
+        "integration_scope_entity_ids",
+        lambda _hass, _domain: (
+            {"sensor.airco_meter_power", "sensor.choreops_helper"},
+            True,
+        ),
+    )
+    logical_devices = [
+        {
+            "id": "logical-airco-power",
+            "name": "Airco power",
+            "entity_id": "sensor.sdm_airco_meter_power",
+            "sources": [{
+                "kind": "entity",
+                "id": "sensor.airco_meter_power",
+                "ignored": False,
+            }],
+        },
+        {
+            "id": "logical-airco-switch",
+            "name": "Airco switch",
+            "entity_id": "switch.sdm_plug_6_local",
+            "sources": [{
+                "kind": "entity",
+                "id": "switch.plug_6_local",
+                "ignored": False,
+            }],
+        },
+    ]
+
+    result = await async_prepare_dashboard_storage_changes(
+        hass,
+        inventory,
+        logical_devices,
+        "logical-airco-power",
+        inventory_is_fresh=True,
+    )
+
+    assert result["status"] == "review_required"
+    assert result["ready"] == 2
+    assert result["blocked"] == 1
+    assert result["changes"] == []
+    safe_items = [
+        item for item in result["items"]
+        if item.get("entity_id") == "sensor.airco_meter_power"
+    ]
+    assert len(safe_items) == 2
+    assert all(item["status"] == "ready" for item in safe_items)
+    assert all(
+        item.get("entity_id") != "switch.plug_6_local"
+        for item in result["items"]
+    )
+    assert sum(
+        item.get("reason") == "dashboard_dynamic_reference_not_reviewed"
+        for item in result["items"]
+    ) == 1
