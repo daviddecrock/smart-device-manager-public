@@ -22,6 +22,7 @@ from .const import (
     CONF_LOGICAL_DEVICE_ORIGIN_ID,
     CONF_LOGICAL_DEVICE_ORIGIN_SOURCE_ID,
     CONF_PARTIAL_MIGRATION_DEVICE,
+    CONF_SOURCE_ENTITY_HIDDEN_ID,
     CONF_SOURCE_FALLBACK,
     CONF_SOURCE_PRIMARY,
     CONF_SOURCE_REPLACEMENT_HISTORY,
@@ -240,6 +241,7 @@ def _recovery_transactions_for_overview(storage: Any, limit: int = 20) -> list[d
     # which made opening the logbook slower as recovery history accumulated.
     newer_by_scope: dict[str, list[int]] = {}
     mapping_ids: list[set[str]] = []
+    rollback_reference_ids: list[set[tuple[str, str]] | None] = []
     scope_values: list[set[str]] = []
     for transaction in transactions:
         mappings = transaction.get("mappings", [])
@@ -253,6 +255,111 @@ def _recovery_transactions_for_overview(storage: Any, limit: int = 20) -> list[d
             )
             if isinstance(entity_id, str) and entity_id
         } if isinstance(mappings, list) else set())
+        metadata = transaction.get("metadata", {})
+        raw_reference_ids = (
+            metadata.get("rollback_reference_keys")
+            if isinstance(metadata, dict)
+            else None
+        )
+        reference_ids: set[tuple[str, str]] | None = None
+        if (
+            isinstance(raw_reference_ids, list)
+            and all(
+                isinstance(item, dict)
+                and isinstance(item.get("reference_type"), str)
+                and bool(item.get("reference_type"))
+                and isinstance(item.get("source_id"), str)
+                and bool(item.get("source_id"))
+                and isinstance(item.get("target_id"), str)
+                and bool(item.get("target_id"))
+                for item in raw_reference_ids
+            )
+        ):
+            reference_ids = {
+                (item["reference_type"], entity_id)
+                for item in raw_reference_ids
+                for entity_id in (item["source_id"], item["target_id"])
+            }
+        elif not isinstance(raw_reference_ids, list):
+            # Older transactions already persist per-reference rollback
+            # manifests on their backup items. Reuse those immutable records
+            # to avoid keeping unrelated automations blocked by a shared file.
+            items = transaction.get("items")
+            if isinstance(items, list) and items:
+                recovered_ids: set[tuple[str, str]] = set()
+                manifest_complete = True
+                for item in items:
+                    if not isinstance(item, dict):
+                        manifest_complete = False
+                        break
+                    kind = item.get("kind", "yaml_file")
+                    if kind == "logical_device_snapshot":
+                        continue
+                    references = item.get("rollback_references")
+                    preexisting = item.get("preexisting_sdm_references", [])
+                    if not isinstance(references, list) or not isinstance(preexisting, list):
+                        manifest_complete = False
+                        break
+                    for reference in references:
+                        if not isinstance(reference, dict):
+                            manifest_complete = False
+                            break
+                        reference_type = reference.get(
+                            "reference_type",
+                            "entity_id",
+                        )
+                        source_id = (
+                            reference.get("source_entity_id")
+                            or reference.get("original_entity_id")
+                            or reference.get("entity_id")
+                        )
+                        target_id = reference.get("target_entity_id")
+                        if not all(
+                            isinstance(value, str) and value
+                            for value in (reference_type, source_id, target_id)
+                        ):
+                            manifest_complete = False
+                            break
+                        recovered_ids.add((reference_type, source_id))
+                        recovered_ids.add((reference_type, target_id))
+                    if not manifest_complete:
+                        break
+                    for reference in preexisting:
+                        if not isinstance(reference, dict):
+                            manifest_complete = False
+                            break
+                        reference_type = reference.get("reference_type")
+                        source_id = reference.get("restore_entity_id")
+                        target_id = (
+                            reference.get("target_entity_id")
+                            or reference.get("entity_id")
+                        )
+                        if not all(
+                            isinstance(value, str) and value
+                            for value in (reference_type, source_id, target_id)
+                        ):
+                            manifest_complete = False
+                            break
+                        recovered_ids.add((reference_type, source_id))
+                        recovered_ids.add((reference_type, target_id))
+                    if not manifest_complete:
+                        break
+                if manifest_complete:
+                    # Entity mappings remain useful for legacy logical-device
+                    # snapshots and are already part of the immutable record.
+                    for mapping in mappings if isinstance(mappings, list) else []:
+                        if not isinstance(mapping, dict):
+                            continue
+                        source_id = mapping.get("original_entity_id")
+                        target_id = mapping.get("sdm_entity_id")
+                        if (
+                            isinstance(source_id, str) and source_id
+                            and isinstance(target_id, str) and target_id
+                        ):
+                            recovered_ids.add(("entity_id", source_id))
+                            recovered_ids.add(("entity_id", target_id))
+                    reference_ids = recovered_ids
+        rollback_reference_ids.append(reference_ids)
         scope = transaction.get("scope", [])
         scope_values.append({
             value for value in scope if isinstance(value, str)
@@ -274,10 +381,17 @@ def _recovery_transactions_for_overview(storage: Any, limit: int = 20) -> list[d
             ):
                 continue
             newer_mappings = mapping_ids[newer_index]
-            # Shared files alone are not a rollback dependency. Only shared
-            # entity IDs (or legacy transactions without mapping metadata)
-            # require reverse order.
-            if (
+            current_references = rollback_reference_ids[index]
+            newer_references = rollback_reference_ids[newer_index]
+            # New transactions persist typed source/target identities for every
+            # changed reference, including device_id and entity_registry_id.
+            # A shared source or target ID of the same reference type is a real
+            # dependency; an unrelated reference in the same file is not.
+            # Legacy records retain the conservative fallback.
+            if current_references is not None and newer_references is not None:
+                if not current_references.intersection(newer_references):
+                    continue
+            elif (
                 current_mappings
                 and newer_mappings
                 and not current_mappings.intersection(newer_mappings)
@@ -1176,6 +1290,20 @@ def _logical_devices(
                     registry, device_registry,
                     entity_entries_cache, device_entries_cache,
                 )
+                source_registry_entry = registry.async_get(data[key])
+                source_hidden_by_sdm = (
+                    data.get(CONF_SOURCE_ENTITY_HIDDEN_ID) == data[key]
+                    and source_registry_entry is not None
+                    and source_registry_entry.hidden_by == er.RegistryEntryHider.INTEGRATION
+                )
+                source_info["entity_hidden"] = bool(
+                    source_registry_entry is not None and source_registry_entry.hidden_by is not None
+                )
+                source_info["hidden_by_sdm"] = source_hidden_by_sdm
+                source_info["can_toggle_visibility"] = bool(
+                    source_registry_entry is not None
+                    and (source_registry_entry.hidden_by is None or source_hidden_by_sdm)
+                )
                 if role == "primary" and data.get(CONF_SOURCE_SUSPENDED):
                     source_info["suspended"] = True
                     source_info["available"] = False
@@ -1485,6 +1613,9 @@ async def async_build_overview(
         dashboard_hits, scanned_dashboard_info, dashboard_discovery = (
             dashboard_inventory_result
         )
+        performance["dashboard_inventory_details"] = dashboard_discovery.get(
+            "performance", {}
+        )
         phase_started = time.perf_counter()
         if include_discovery:
             dashboard_info = scanned_dashboard_info
@@ -1649,6 +1780,24 @@ async def async_build_overview(
         ignored_device_ids,
         zigbee_registry_devices_by_ieee=zigbee_registry_by_ieee,
     )
+    source_rename_suggestions = []
+    for subentry in entry.subentries.values():
+        pending_records = subentry.data.get("_sdm_pending_source_renames")
+        if not isinstance(pending_records, dict):
+            continue
+        for role, pending in pending_records.items():
+            if not isinstance(pending, dict):
+                continue
+            source_rename_suggestions.append(
+                {
+                    "logical_id": subentry.subentry_id,
+                    "logical_name": subentry.data.get("name", subentry.title),
+                    "source_role": role,
+                    "old_entity_id": pending.get("old_entity_id"),
+                    "new_entity_id": pending.get("new_entity_id"),
+                    "registry_entry_id": pending.get("registry_entry_id"),
+                }
+            )
     performance["replacement_detection_ms"] = round(
         (time.perf_counter() - phase_started) * 1000, 1
     )
@@ -1716,4 +1865,5 @@ async def async_build_overview(
         ),
         "issues": issues,
         "replacement_suggestions": replacement_suggestions,
+        "source_rename_suggestions": source_rename_suggestions,
     }
