@@ -386,8 +386,8 @@ async def test_transaction_status_commit_survives_process_loss_after_disk_write(
 
     real_save = storage._async_save_and_verify_impl
 
-    async def commit_then_terminate(data=None):
-        await real_save(data)
+    async def commit_then_terminate(data=None, *, operation="storage_save"):
+        await real_save(data, operation=operation)
         raise _SimulatedProcessDeath()
 
     storage._async_save_and_verify_impl = commit_then_terminate
