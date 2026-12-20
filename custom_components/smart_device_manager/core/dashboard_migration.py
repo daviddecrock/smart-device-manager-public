@@ -16,6 +16,7 @@ import yaml
 from homeassistant.helpers import json as json_helper
 
 from .migration_execution import MigrationFileError, _read_snapshot, _safe_file_path
+from .dashboard_scope import integration_scope_entity_ids
 
 _SUPPORTED_LOCATION = re.compile(
     r"(?:^|\.)(?:entity|entity_id)(?:\[\d+\])?$"
@@ -57,7 +58,9 @@ def _dashboard_config_path_parts(location: str) -> list[str | int] | None:
     if not isinstance(location, str) or not location:
         return None
     parts: list[str | int] = []
-    for match in re.finditer(r"([A-Za-z0-9_-]+)|\[(\d+)\]", location):
+    # Lovelace card-mod uses selector keys such as ``mushroom-shape-icon$``.
+    # They are ordinary mapping keys in the discovered config path.
+    for match in re.finditer(r"([A-Za-z0-9_$-]+)|\[(\d+)\]", location):
         token = match.group(1) if match.group(1) is not None else match.group(2)
         parts.append(int(token) if match.group(2) is not None else token)
     normalized = "".join(
@@ -108,8 +111,8 @@ def build_dashboard_config_migration(
         }
 
     items: list[dict[str, Any]] = []
-    prepared: list[tuple[list[str | int], str, str]] = []
-    seen_locations: set[tuple[str | int, ...]] = set()
+    prepared: list[tuple[list[str | int], str, str, int | None, int | None]] = []
+    seen_locations: set[tuple[Any, ...]] = set()
     blocked = 0
     for reference in references:
         entity_id = reference.get("entity_id")
@@ -122,14 +125,16 @@ def build_dashboard_config_migration(
             reason = "dashboard_entity_id_invalid"
         elif target is None or not target:
             reason = "ambiguous_or_missing_logical_target"
-        elif reference.get("in_code") is not False:
+        elif reference.get("in_code") is not False and reference.get("template_static") is not True:
             reason = "dashboard_embedded_or_dynamic_reference"
-        elif not _supported_location(location):
+        elif not _supported_location(location) and reference.get("template_static") is not True:
             reason = "dashboard_field_not_supported"
         elif parts is None:
             reason = "dashboard_reference_location_invalid"
         else:
-            location_key = tuple(parts)
+            location_key = tuple(parts) + (
+                reference.get("template_start"), reference.get("template_end")
+            )
             if location_key in seen_locations:
                 reason = "dashboard_reference_location_ambiguous"
             else:
@@ -139,10 +144,23 @@ def build_dashboard_config_migration(
                 except ValueError:
                     reason = "dashboard_reference_location_missing"
                 else:
-                    if current_value != entity_id:
+                    start, end = reference.get("template_start"), reference.get("template_end")
+                    if reference.get("template_static") is True:
+                        if (
+                            not isinstance(current_value, str)
+                            or not isinstance(start, int)
+                            or not isinstance(end, int)
+                            or start < 0
+                            or end <= start
+                            or current_value[start:end] != entity_id
+                        ):
+                            reason = "dashboard_template_span_changed"
+                        else:
+                            prepared.append((parts, entity_id, target, start, end))
+                    elif current_value != entity_id:
                         reason = "dashboard_reference_value_changed"
                     else:
-                        prepared.append((parts, entity_id, target))
+                        prepared.append((parts, entity_id, target, None, None))
 
         item = {
             "entity_id": entity_id,
@@ -152,6 +170,9 @@ def build_dashboard_config_migration(
             "view_index": reference.get("view_index"),
             "view_title": reference.get("view_title"),
             "location": location,
+            "template_start": reference.get("template_start"),
+            "template_end": reference.get("template_end"),
+            "template_static": reference.get("template_static", False),
             "card_type": reference.get("card_type"),
             "card_name": reference.get("card_name"),
             "edit": reference.get("edit"),
@@ -172,8 +193,18 @@ def build_dashboard_config_migration(
         }
 
     migrated = deepcopy(config)
-    for parts, _source, target in prepared:
-        _dashboard_config_set(migrated, parts, target)
+    grouped_template_edits: dict[tuple[str | int, ...], list[tuple[int, int, str]]] = {}
+    for parts, _source, target, start, end in prepared:
+        if start is None or end is None:
+            _dashboard_config_set(migrated, parts, target)
+        else:
+            grouped_template_edits.setdefault(tuple(parts), []).append((start, end, target))
+    for parts_key, edits in grouped_template_edits.items():
+        parts = list(parts_key)
+        value = _dashboard_config_value(migrated, parts)
+        for start, end, target in sorted(edits, reverse=True):
+            value = value[:start] + target + value[end:]
+        _dashboard_config_set(migrated, parts, value)
 
     return {
         "status": "ready_for_review" if prepared else "nothing_to_migrate",
@@ -276,30 +307,50 @@ def _prepare_yaml_dashboard_text(
         if len(matches) != 1:
             raise ValueError("dashboard_yaml_reference_location_ambiguous")
         node = matches[0]
+        is_template = reference.get("template_static") is True
         if (
             node.tag != "tag:yaml.org,2002:str"
-            or node.value != entity_id
             or node.style not in (None, "'", '"')
+            or (not is_template and node.value != entity_id)
         ):
             raise ValueError("dashboard_yaml_reference_not_static_scalar")
         start = node.start_mark.index
         end = node.end_mark.index
         original_scalar = source_text[start:end]
-        if original_scalar not in {
+        if not is_template and original_scalar not in {
             entity_id,
             f"'{entity_id}'",
             f'"{entity_id}"',
         }:
             raise ValueError("dashboard_yaml_source_span_mismatch")
+        if is_template:
+            entity_start = reference.get("template_start")
+            entity_end = reference.get("template_end")
+            raw_value = original_scalar
+            if node.style in ("'", '"'):
+                if len(raw_value) < 2 or raw_value[0] != node.style or raw_value[-1] != node.style:
+                    raise ValueError("dashboard_yaml_template_source_span_mismatch")
+                raw_value = raw_value[1:-1]
+            if (
+                not isinstance(entity_start, int)
+                or not isinstance(entity_end, int)
+                or entity_start < 0
+                or entity_end <= entity_start
+                or node.value != raw_value
+                or node.value[entity_start:entity_end] != entity_id
+            ):
+                raise ValueError("dashboard_yaml_template_source_span_mismatch")
+            # PyYAML marks include the surrounding quote characters. The
+            # template offsets refer to the scalar value, so advance by the
+            # opening quote only; using the total quote overhead shifts the
+            # replacement one character to the right.
+            start += (1 if node.style in ("'", '"') else 0) + entity_start
+            end = start + (entity_end - entity_start)
         if (start, end) in seen_spans:
             raise ValueError("dashboard_yaml_duplicate_source_span")
         seen_spans.add((start, end))
-        replacement = (
-            target
-            if node.style is None
-            else f"'{target}'"
-            if node.style == "'"
-            else f'"{target}"'
+        replacement = target if is_template or node.style is None else (
+            f"'{target}'" if node.style == "'" else f'"{target}"'
         )
         replacements.append((start, end, replacement))
 
@@ -374,6 +425,7 @@ async def async_prepare_dashboard_storage_changes(
         "blocked": 0,
         "items": [],
         "changes": [],
+        "preexisting_sdm_references": [],
     }
     requested_reference_ids: set[str] | None = None
     if selected_reference_ids is not None:
@@ -457,6 +509,17 @@ async def async_prepare_dashboard_storage_changes(
     else:
         raise ValueError("logical_device_not_found")
 
+    selected_sdm_entity_ids = {
+        device.get("entity_id")
+        for device in selected_devices
+        if isinstance(device.get("entity_id"), str) and device.get("entity_id")
+    }
+    result["preexisting_sdm_references"] = [
+        reference
+        for reference in dashboard_inventory.get("references", [])
+        if reference.get("entity_id") in selected_sdm_entity_ids
+    ]
+
     selected_source_ids = {
         source.get("id")
         for device in selected_devices
@@ -471,31 +534,129 @@ async def async_prepare_dashboard_storage_changes(
         )
     }
 
-    # A dynamic dashboard field with an explicit entity ID blocks only the
-    # logical device that owns that source. Truly opaque dynamic code remains
-    # a global blocker because SDM cannot prove which device it may reference.
+    # Dynamic dashboard fields are attributed in three ways:
+    # - exact entity IDs are matched directly against the selected sources;
+    # - bounded integration scopes are resolved against the live entity registry
+    #   and transitive state-attribute entity IDs, without rendering Jinja;
+    # - opaque/unbounded expressions remain global blockers.
     dynamic_references = dashboard_inventory.get("dynamic_references", [])
-    relevant_dynamic_references = [
-        reference
-        for reference in dynamic_references
-        if not reference.get("entity_ids")
-        or selected_source_ids.intersection(reference.get("entity_ids", []))
-    ]
-    if relevant_dynamic_references:
-        result.update(
-            status="review_required",
-            blocked=len(relevant_dynamic_references),
-            items=[
-                {
-                    **reference,
-                    "status": "blocked",
-                    "reason": "dashboard_dynamic_reference_not_reviewed",
-                }
-                for reference in relevant_dynamic_references
-            ],
-        )
-        return result
+    integration_scope_cache: dict[
+        tuple[str, str | None, tuple[tuple[str, str], ...]], tuple[set[str], bool]
+    ] = {}
+    relevant_dynamic_references: list[dict[str, Any]] = []
+    for reference in dynamic_references:
+        if reference.get("opaque_lookup") is True:
+            relevant_dynamic_references.append(reference)
+            continue
+        explicit_ids = {
+            entity_id
+            for entity_id in reference.get("entity_ids", [])
+            if isinstance(entity_id, str) and entity_id
+        }
+        if selected_source_ids.intersection(explicit_ids):
+            relevant_dynamic_references.append(reference)
+            continue
 
+        raw_domains = reference.get("bounded_integration_domains", [])
+        domains = [
+            domain for domain in raw_domains
+            if isinstance(domain, str) and domain
+        ] if isinstance(raw_domains, list) else []
+        if domains and reference.get("unbounded") is not True:
+            scope_matches = False
+            raw_scope_specs = reference.get("bounded_integration_scopes", [])
+            scope_specs_by_domain: dict[
+                str, list[tuple[dict[str, str], str | None]]
+            ] = {}
+            scope_specs_valid = isinstance(raw_scope_specs, list)
+            if isinstance(raw_scope_specs, list):
+                for scope_spec in raw_scope_specs:
+                    if not isinstance(scope_spec, dict):
+                        scope_specs_valid = False
+                        continue
+                    domain = scope_spec.get("domain")
+                    filters = scope_spec.get("root_attribute_filters")
+                    entity_domain = scope_spec.get("root_entity_domain")
+                    if (
+                        not isinstance(domain, str)
+                        or domain not in domains
+                        or not isinstance(filters, dict)
+                        or not filters
+                        or any(
+                            not isinstance(key, str)
+                            or not isinstance(value, str)
+                            or not key
+                            or not value
+                            for key, value in filters.items()
+                        )
+                        or (
+                            entity_domain is not None
+                            and (
+                                not isinstance(entity_domain, str)
+                                or not re.fullmatch(r"[a-z][a-z0-9_]*", entity_domain)
+                            )
+                        )
+                    ):
+                        scope_specs_valid = False
+                        continue
+                    scope_specs_by_domain.setdefault(domain, []).append(
+                        (filters, entity_domain)
+                    )
+            if raw_scope_specs and set(scope_specs_by_domain) != set(domains):
+                scope_specs_valid = False
+
+            scope_complete = (
+                len(domains) == len(raw_domains) and scope_specs_valid
+            )
+            for integration_domain in domains:
+                filters_list = scope_specs_by_domain.get(integration_domain, [])
+                if filters_list:
+                    scope_entity_ids: set[str] = set()
+                    complete = True
+                    for filters, entity_domain in filters_list:
+                        cache_key = (
+                            integration_domain,
+                            entity_domain,
+                            tuple(sorted(filters.items())),
+                        )
+                        if cache_key not in integration_scope_cache:
+                            scope_kwargs: dict[str, Any] = {
+                                "root_attribute_filters": filters,
+                            }
+                            if entity_domain is not None:
+                                scope_kwargs["root_entity_domain"] = entity_domain
+                            integration_scope_cache[cache_key] = (
+                                integration_scope_entity_ids(
+                                    hass, integration_domain, **scope_kwargs
+                                )
+                            )
+                        resolved_ids, scope_ok = integration_scope_cache[cache_key]
+                        scope_entity_ids.update(resolved_ids)
+                        if not scope_ok:
+                            complete = False
+                    if not complete:
+                        scope_complete = False
+                        break
+                else:
+                    cache_key = (integration_domain, None, ())
+                    if cache_key not in integration_scope_cache:
+                        integration_scope_cache[cache_key] = (
+                            integration_scope_entity_ids(hass, integration_domain)
+                        )
+                    scope_entity_ids, complete = integration_scope_cache[cache_key]
+                    if not complete:
+                        scope_complete = False
+                        break
+                if selected_source_ids.intersection(scope_entity_ids):
+                    scope_matches = True
+            if scope_matches or not scope_complete:
+                relevant_dynamic_references.append(reference)
+            # A fully inspected bounded scope with no selected source ID is
+            # attributable to other entities and does not block this migration.
+            continue
+
+        if reference.get("unbounded") is True or not explicit_ids:
+            relevant_dynamic_references.append(reference)
     mappings = _build_dashboard_source_mappings(
         logical_devices, ignore_logical_device_ids=ignore_logical_device_ids
     )
@@ -508,6 +669,20 @@ async def async_prepare_dashboard_storage_changes(
     if not references:
         if requested_reference_ids:
             raise ValueError("dashboard_reference_selection_stale")
+        if relevant_dynamic_references:
+            result.update(
+                status="review_required",
+                blocked=len(relevant_dynamic_references),
+                items=[
+                    {
+                        **reference,
+                        "status": "blocked",
+                        "reason": "dashboard_dynamic_reference_not_reviewed",
+                    }
+                    for reference in relevant_dynamic_references
+                ],
+            )
+            return result
         result["status"] = (
             "review_required" if scan_status != "complete" else "nothing_to_migrate"
         )
@@ -576,7 +751,7 @@ async def async_prepare_dashboard_storage_changes(
         for item in plan["items"]:
             identity = "\\0".join(str(item.get(key) or "") for key in (
                 "dashboard", "view_index", "location", "entity_id", "target_entity_id"
-            ))
+        )) + "\\0" + str(item.get("template_start", ""))
             item["item_id"] = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
             known_ids.add(item["item_id"])
         if plan["blocked"]:
@@ -639,6 +814,13 @@ async def async_prepare_dashboard_storage_changes(
                 if item["item_id"] in selected_ids else item
                 for item in all_items
             ]
+            continue
+
+        # A relevant dynamic expression blocks the complete transaction, but
+        # exact references from successfully scanned cards should still be
+        # shown in the preview. Do not prepare file snapshots or changes in
+        # this case; the preview is diagnostic only until every blocker clears.
+        if relevant_dynamic_references:
             continue
 
         if mode == "storage":
@@ -765,6 +947,30 @@ async def async_prepare_dashboard_storage_changes(
         for item in all_items
     ):
         raise ValueError("dashboard_reference_selection_not_safe")
+
+    if relevant_dynamic_references:
+        dynamic_items = [
+            {
+                **reference,
+                "status": "blocked",
+                "reason": "dashboard_dynamic_reference_not_reviewed",
+            }
+            for reference in relevant_dynamic_references
+        ]
+        result.update(
+            status="review_required",
+            blocked=blocked + len(dynamic_items),
+            ready=sum(
+                item.get("status") == "ready" and item.get("selected") is True
+                for item in all_items
+            ),
+            total=len(all_items) + len(dynamic_items),
+            items=all_items + dynamic_items,
+            changes=[],
+            selected_reference_ids=sorted(selected_ids),
+            skipped_references=skipped_items,
+        )
+        return result
 
     if blocked:
         result.update(
