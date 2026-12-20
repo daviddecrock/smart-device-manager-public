@@ -20,6 +20,7 @@ const I18N = {
     tab_history: "Geschiedenis",
     tab_recovery: "Herstel",
     loading: "Gegevens laden…",
+    inventory_not_loaded: "Open Migratie om de configuratieverwijzingen te inventariseren.",
     load_error: "Het overzicht kon niet geladen worden.",
     api_contract_mismatch: "De SDM-bestanden zijn bijgewerkt, maar Home Assistant gebruikt nog de eerder geladen Python-code. Herstart Home Assistant volledig voordat je SDM-acties uitvoert.",
     retry: "Opnieuw proberen",
@@ -160,8 +161,8 @@ const I18N = {
     mig_source_apply: "Deze bron migreren",
     mig_source_confirm: "Maak eerst een volledige Home Assistant-back-up. SDM maakt daarnaast een afzonderlijke back-up van alle betrokken YAML-, dashboard- en UI-groepsinstellingen. Alleen de geselecteerde functie/bron wordt gemigreerd. Andere functies van hetzelfde apparaat blijven ongewijzigd. Doorgaan?",
     mig_partial_create: "Bron afzonderlijk migreren",
-    mig_partial_notice: "SDM gebruikt of maakt een afzonderlijk logisch apparaat voor deze bron. Alle exact gevonden, veilige verwijzingen worden automatisch meegenomen. Niet-gescande of geblokkeerde verwijzingen blijven bij het oorspronkelijke logische apparaat en de fysieke bron.",
-    mig_partial_confirm: "SDM maakt of hergebruikt een afzonderlijk logisch kindapparaat. Alle exact gevonden, veilige verwijzingen binnen deze bron worden automatisch naar dit apparaat omgezet. Niet-gescande of geblokkeerde verwijzingen blijven bij het oorspronkelijke logische apparaat en de fysieke bron. De terugmigratie gebeurt afzonderlijk voor deze brontransactie. Doorgaan?",
+    mig_partial_notice: "SDM gebruikt of maakt een afzonderlijk logisch apparaat voor deze bron. Het fysieke apparaat kan daarna niet meer als één geheel aan SDM worden toegevoegd. Alle exact gevonden, veilige verwijzingen worden automatisch meegenomen. Niet-gescande of geblokkeerde verwijzingen blijven bij het oorspronkelijke logische apparaat en de fysieke bron.",
+    mig_partial_confirm: "SDM maakt of hergebruikt een afzonderlijk logisch kindapparaat. Het fysieke apparaat kan daarna niet meer als één geheel aan SDM worden toegevoegd. Alle exact gevonden, veilige verwijzingen binnen deze bron worden automatisch naar dit apparaat omgezet. Niet-gescande of geblokkeerde verwijzingen blijven bij het oorspronkelijke logische apparaat en de fysieke bron. De terugmigratie gebeurt afzonderlijk voor deze brontransactie. Doorgaan?",
     mig_partial_created: "Het afzonderlijke logische apparaat is beschikbaar. De volledige bronmigratie wordt nu voorbereid.",
     mig_partial_badge: "Afzonderlijke bron",
     mig_device_title: "Migratie van {name}",
@@ -172,10 +173,13 @@ const I18N = {
     mig_device_group_unknown: "UI-groep",
     mig_device_group_scan_incomplete: "De UI-groepen konden niet volledig worden gecontroleerd. Migratie blijft geblokkeerd.",
     mig_device_loading: "Alle YAML- en dashboardverwijzingen voor dit apparaat zoeken…",
-    mig_device_none: "Geen statische YAML- of dashboardverwijzingen voor dit apparaat gevonden.",
+    mig_device_none: "Geen fysieke bronverwijzingen gevonden die voor dit apparaat nog moeten worden aangepast.",
     mig_device_apply: "Alle verwijzingen van dit apparaat migreren",
     mig_device_confirm: "Maak eerst een volledige Home Assistant-back-up. SDM maakt daarnaast een afzonderlijke back-up van alle betrokken YAML-, dashboard- en UI-groepsinstellingen. Alle veilige verwijzingen worden samen aangepast. De aangevinkte dynamische YAML-verwijzingen blijven ongewijzigd en worden in de migratiegeschiedenis vermeld. Dashboardfouten en onveilige koppelingen blijven blokkeren. Doorgaan?",
-    mig_device_success: "Alle gevonden verwijzingen zijn samen gemigreerd en gecontroleerd.",
+    mig_device_success: "Alle gevonden fysieke bronverwijzingen zijn samen gemigreerd en gecontroleerd; bestaande SDM-verwijzingen zijn behouden.",
+    mig_device_noop_apply: "Apparaat migreren en herstelregistratie maken",
+    mig_device_noop_confirm: "De volledige controle is afgerond: er zijn geen fysieke bronverwijzingen gevonden die nog moeten worden aangepast. Eventuele bestaande SDM-verwijzingen blijven behouden. SDM maakt een herstelregistratie met de logische apparaatidentiteit en fysieke bron. Er worden geen configuratiebestanden gewijzigd. Doorgaan?",
+    mig_device_noop_success: "Migratie afgerond. Er waren geen fysieke bronverwijzingen die nog moesten worden aangepast; bestaande SDM-verwijzingen blijven behouden. SDM heeft de apparaatidentiteit en fysieke bron in een hersteltransactie vastgelegd. Er zijn geen configuratiebestanden gewijzigd.",
     mig_device_failed: "De volledige migratie is niet uitgevoerd. Vernieuw het overzicht en controleer de blokkades. Er zijn geen gedeeltelijke wijzigingen bedoeld.",
     mig_device_templates: "{n} algemene YAML-sjabloonvelden zijn niet inhoudelijk gecontroleerd; deze worden niet gewijzigd.",
     mig_device_unscoped_dynamic: "{n} andere dynamische YAML-verwijzingen konden niet aan dit apparaat worden gekoppeld; ze blijven als algemene scan-onzekerheid geregistreerd.",
@@ -187,7 +191,7 @@ const I18N = {
     mig_device_blocked: "{n} verwijzing(en) zijn geblokkeerd vanwege een onveilige of dubbelzinnige koppeling.",
     mig_device_dashboard_blocked: "{n} dashboardverwijzing(en) of dynamische dashboardconfiguratie(s) blokkeren de migratie. Controleer de getoonde kaarten en sjablonen; zolang niet alles veilig kan worden verwerkt, wordt ook de YAML-migratie tegengehouden.",
     mig_device_selected: "{n} geselecteerd",
-    mig_preexisting_sdm_notice: "{n} bestaande SDM-verwijzing(en) gevonden. Deze automatiseringen gebruiken SDM al en hoeven niet gemigreerd te worden. Ze worden niet meegeteld als nieuwe migratieverwijzingen. Bij rollback kun je afzonderlijk kiezen of je ze terugzet.",
+    mig_preexisting_sdm_notice: "{n} bestaande SDM-verwijzing(en) gevonden. Deze verwijzingen zijn al aan SDM gekoppeld en blijven ongewijzigd; ze hoeven niet opnieuw gemigreerd te worden.",
     mig_preexisting_sdm_scan_failed: "SDM kon bestaande SDM-verwijzingen niet betrouwbaar controleren. Migratie is geblokkeerd om rollback-informatie niet te verliezen.",
 
     mig_recovery_title: "Migratiegeschiedenis en herstel",
@@ -314,6 +318,17 @@ const I18N = {
     f_source_primary: "Hoofdbron",
     f_source_fallback: "Extra knopbron (optioneel)",
     f_event_map: "Vertaling van acties (optioneel)",
+    source_hide: "Fysieke bron verbergen",
+    source_show: "Fysieke bron zichtbaar maken",
+    source_hide_all: "Alle fysieke bronnen verbergen",
+    source_show_all: "Alle fysieke bronnen zichtbaar maken",
+    source_hidden: "Verborgen",
+    source_visible: "Zichtbaar",
+    source_mixed: "Gedeeltelijk verborgen",
+    source_hidden_external: "Verborgen buiten SDM-beheer",
+    source_hide_confirm: "Weet je zeker dat je deze fysieke bron wilt verbergen? De entiteit blijft actief en SDM blijft ze gebruiken.",
+    source_hide_all_confirm: "Weet je zeker dat je alle geschikte fysieke bronnen van dit SDM-apparaat wilt verbergen? De entiteiten blijven actief en SDM blijft ze gebruiken.",
+    source_visibility_failed: "De zichtbaarheid van de fysieke bron kon niet worden gewijzigd.",
     f_energy_history_sources: "Extra cumulatieve energiesensor per energiemeter (optioneel)",
     h_event_map: "Een regel per actie, bijvoorbeeld: toggle=druk. Zo blijven je automatiseringen werken als je een knop van een ander merk gebruikt.",
     e_required: "Vul een naam in.",
@@ -358,6 +373,7 @@ const I18N = {
     tab_history: "History",
     tab_recovery: "Recovery",
     loading: "Loading…",
+    inventory_not_loaded: "Open Migration to scan configuration references.",
     load_error: "The overview could not be loaded.",
     api_contract_mismatch: "SDM files were updated, but Home Assistant is still using the previously loaded Python code. Fully restart Home Assistant before using SDM actions.",
     retry: "Try again",
@@ -498,8 +514,8 @@ const I18N = {
     mig_source_apply: "Migrate this source",
     mig_source_confirm: "Create a full Home Assistant backup first. SDM will also create a separate backup of all affected YAML, dashboard and UI-group settings. Only the selected function/source will be migrated. Other functions on the same device remain unchanged. Continue?",
     mig_partial_create: "Migrate safe references separately",
-    mig_partial_notice: "SDM uses or creates a separate logical device. Only selected, fully verified references are changed. Unscanned and blocked references remain pointed at the physical source.",
-    mig_partial_confirm: "SDM will create or reuse a separate logical child device. Only selected, verified references will be changed to this device. Unscanned and blocked references remain unchanged. Rollback is separate for this source transaction. Continue?",
+    mig_partial_notice: "SDM uses or creates a separate logical device for this source. Afterward, the physical device can no longer be added to SDM as one complete device. Only selected, fully verified references are changed. Unscanned and blocked references remain pointed at the physical source.",
+    mig_partial_confirm: "SDM will create or reuse a separate logical child device. Afterward, the physical device can no longer be added to SDM as one complete device. Only selected, verified references will be changed to this device. Unscanned and blocked references remain unchanged. Rollback is separate for this source transaction. Continue?",
     mig_partial_created: "The separate logical device is ready. The source migration is now being prepared.",
     mig_partial_badge: "Partial migration",
     mig_device_title: "Migrate {name}",
@@ -510,10 +526,13 @@ const I18N = {
     mig_device_group_unknown: "UI group",
     mig_device_group_scan_incomplete: "UI groups could not be fully checked. Migration remains blocked.",
     mig_device_loading: "Searching all YAML references for this device…",
-    mig_device_none: "No static YAML references found for this device.",
+    mig_device_none: "No physical-source references remain to be changed for this device.",
     mig_device_apply: "Migrate all references for this device",
     mig_device_confirm: "Create a full Home Assistant backup first. SDM also backs up every affected YAML file, dashboard and UI-group configuration. All safe references are changed together. Checked dynamic YAML references remain unchanged and are recorded in migration history. Dashboard errors and unsafe mappings still block migration. Continue?",
-    mig_device_success: "All discovered references were migrated together and verified.",
+    mig_device_success: "All discovered physical-source references were migrated together and verified; existing SDM references were preserved.",
+    mig_device_noop_apply: "Migrate device and create recovery record",
+    mig_device_noop_confirm: "The complete scan found no physical-source references that still need changing. Any existing SDM references will be preserved. SDM will create a recovery record containing the logical device identity and physical source. No configuration files will be changed. Continue?",
+    mig_device_noop_success: "Migration completed. No physical-source references needed changing; existing SDM references were preserved. SDM recorded the logical device identity and physical source in a recovery transaction. No configuration files were changed.",
     mig_device_failed: "The complete migration was not applied. Refresh the overview and review the blockers. Partial changes are not intended.",
     mig_device_templates: "{n} general YAML template fields were not inspected; they will not be changed.",
     mig_device_unscoped_dynamic: "{n} other dynamic YAML references could not be linked to this device; they remain recorded as global scan uncertainty.",
@@ -525,7 +544,7 @@ const I18N = {
     mig_device_blocked: "{n} reference(s) are blocked because the mapping is unsafe or ambiguous.",
     mig_device_dashboard_blocked: "{n} dashboard reference(s) block migration. Dashboard changes cannot yet be safely applied; YAML migration is therefore blocked too.",
     mig_device_selected: "{n} selected",
-    mig_preexisting_sdm_notice: "{n} pre-existing SDM reference(s) found. These automations already use SDM and do not need migration. They are not counted as newly migrated references. During rollback, you can separately choose whether to restore them.",
+    mig_preexisting_sdm_notice: "{n} pre-existing SDM reference(s) found. These references are already linked to SDM and remain unchanged; they do not need to be migrated again.",
     mig_preexisting_sdm_scan_failed: "SDM could not reliably inspect pre-existing SDM references. Migration is blocked to avoid losing rollback information.",
 
     mig_recovery_title: "Migration history and recovery",
@@ -651,6 +670,17 @@ const I18N = {
     f_source_primary: "Primary source",
     f_source_fallback: "Additional button source (optional)",
     f_event_map: "Action translation (optional)",
+    source_hide: "Hide physical source",
+    source_show: "Show physical source",
+    source_hide_all: "Hide all physical sources",
+    source_show_all: "Show all physical sources",
+    source_hidden: "Hidden",
+    source_visible: "Visible",
+    source_mixed: "Partially hidden",
+    source_hidden_external: "Hidden outside SDM control",
+    source_hide_confirm: "Are you sure you want to hide this physical source? The entity remains active and SDM continues to use it.",
+    source_hide_all_confirm: "Are you sure you want to hide all eligible physical sources of this SDM device? The entities remain active and SDM continues to use them.",
+    source_visibility_failed: "The physical source visibility could not be changed.",
     f_energy_history_sources: "Additional cumulative energy history sensor per energy meter (optional)",
     h_event_map: "One line per action, for example: toggle=press. This keeps your automations working if you use a button from another brand.",
     e_required: "Enter a name.",
@@ -919,6 +949,24 @@ tr:last-child td { border-bottom: none; }
 .field { margin-bottom: 16px; }
 .field label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
 .field .help { font-size: 12px; color: var(--sdm-muted); margin-top: 5px; }
+.source-visibility-switch {
+  appearance: none; -webkit-appearance: none; position: relative; display: inline-flex;
+  align-items: center; width: 42px; height: 24px; padding: 2px; margin: 0;
+  border: 1px solid var(--sdm-line); border-radius: 999px;
+  background: var(--sdm-line); cursor: pointer; flex: 0 0 auto;
+  transition: background .15s ease, border-color .15s ease;
+}
+.source-visibility-switch::before {
+  content: ""; display: block; width: 18px; height: 18px; border-radius: 50%;
+  background: var(--primary-background-color, #fff);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .25); transition: transform .15s ease;
+}
+.source-visibility-switch[aria-checked="true"],
+.source-visibility-switch[data-mixed="true"] { background: var(--sdm-accent); border-color: var(--sdm-accent); }
+.source-visibility-switch[aria-checked="true"]::before { transform: translateX(18px); }
+.source-visibility-switch[data-mixed="true"]::before { transform: translateX(9px); }
+.source-visibility-switch:focus-visible { outline: 2px solid var(--sdm-accent); outline-offset: 2px; }
+.source-visibility-control { display: inline-flex; align-items: center; gap: 7px; margin-left: auto; }
 .inp { width: 100%; font: inherit; font-size: 14px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--sdm-line);
   background: var(--primary-background-color, #fafafa); color: inherit; outline: none; }
 .inp:focus { border-color: var(--sdm-accent); }
@@ -1325,14 +1373,62 @@ class SdmPanel extends HTMLElement {
     this.dispatchEvent(new CustomEvent("hass-more-info", { bubbles: true, composed: true, detail: { entityId } }));
   }
 
+  _overviewRequestOptions() {
+    const tab = this._tab || "overview";
+    const includeDiscovery = tab === "migration" || tab === "groups";
+    const includeLogicalDetails = includeDiscovery
+      || tab === "logical"
+      || tab === "history";
+    const includeLogbook = tab === "logbook" || tab === "recovery";
+    return {
+      include_discovery: includeDiscovery,
+      include_logical_details: includeLogicalDetails,
+      include_logbook: includeLogbook,
+    };
+  }
+
+  _mergeOverviewData(data, requestOptions) {
+    const previous = this._data;
+    if (!previous) return data;
+
+    const merged = { ...previous, ...data };
+    if (!requestOptions.include_discovery && previous.discovery_loaded === true) {
+      for (const key of [
+        "dashboards",
+        "dashboard_entity_references",
+        "configuration_discovery",
+        "yaml_migration_plan",
+        "ui_group_helpers",
+      ]) {
+        merged[key] = previous[key];
+      }
+      merged.discovery_loaded = true;
+    }
+    if (!requestOptions.include_logical_details && previous.logical_details_loaded === true) {
+      merged.logical_devices = previous.logical_devices;
+      merged.logical_details_loaded = true;
+    }
+    if (!requestOptions.include_logbook && previous.logbook_loaded === true) {
+      merged.sdm_log_events = previous.sdm_log_events;
+      merged.logbook_loaded = true;
+    }
+    if (
+      !requestOptions.include_discovery
+      && !requestOptions.include_logical_details
+      && !requestOptions.include_logbook
+    ) {
+      merged.migration_recovery = previous.migration_recovery;
+    }
+    return merged;
+  }
+
   async _load(silent = false, forceRefresh = false) {
     if (!this._hass) return;
     if (this._loadRetryTimer) {
       window.clearTimeout(this._loadRetryTimer);
       this._loadRetryTimer = null;
     }
-    // Every tab is backed by the same complete snapshot. Coalesce refreshes
-    // and tab changes while the single full-inventory request is active.
+    // Coalesce requests while the active tab's required data is loading.
     if (this._loadInFlight) {
       // A periodic refresh must not queue behind an already-running full
       // inventory request. A deliberate post-change refresh may still queue.
@@ -1357,6 +1453,7 @@ class SdmPanel extends HTMLElement {
     this._loadRequestId = requestId;
     this._deferredLoadError = false;
     if (!silent) { this._loading = true; this._renderAll(); }
+    const requestOptions = this._overviewRequestOptions();
     const fetchStarted = performance.now();
     let fetchMs = 0;
     let payloadBytes = 0;
@@ -1364,18 +1461,16 @@ class SdmPanel extends HTMLElement {
     try {
       const data = await this._hass.callWS({
         type: "smart_device_manager/overview",
-        include_discovery: true,
-        include_logical_details: true,
-        include_logbook: true,
+        ...requestOptions,
       });
       fetchMs = performance.now() - fetchStarted;
       if (requestId !== this._loadRequestId) return;
       const measureStarted = performance.now();
       payloadBytes = new TextEncoder().encode(JSON.stringify(data)).length;
       payloadMeasureMs = performance.now() - measureStarted;
-      this._data = data;
-      this._scheduleStartupRefresh(data);
-      if (data.discovery_loaded === true) {
+      this._data = this._mergeOverviewData(data, requestOptions);
+      this._scheduleStartupRefresh(this._data);
+      if (this._data.discovery_loaded === true) {
         const migrationGroups = this._migrationPhysicalGroups();
         this._migrationBadgeCount = migrationGroups.physical.length + migrationGroups.logical.length;
         this._migrationBadgeLoaded = true;
@@ -1389,9 +1484,9 @@ class SdmPanel extends HTMLElement {
     } catch (e) {
       fetchMs = performance.now() - fetchStarted;
       if (requestId !== this._loadRequestId) return;
-      this._logbookError = true;
-      // Do not present an old migration count as current after a failed refresh.
-      this._migrationBadgeLoaded = false;
+      if (requestOptions.include_logbook) this._logbookError = true;
+      // Only invalidate the migration badge when its discovery data was requested.
+      if (requestOptions.include_discovery) this._migrationBadgeLoaded = false;
       const errorCode = String(e?.code || e?.message || "unknown_error");
       if (typeof console !== "undefined" && typeof console.warn === "function") {
         console.warn("[SDM] Overview request failed:", errorCode);
@@ -1473,11 +1568,10 @@ class SdmPanel extends HTMLElement {
     this._toastTimer = setTimeout(() => el.classList.remove("on"), 4500);
   }
   async _refreshSoon() {
-    // All data is now loaded together, so a configuration change needs one
-    // complete refresh rather than the former lightweight + discovery pair.
+    // Refresh the sections already loaded and the data required by the active
+    // tab. Discovery, logical details and the logbook are loaded on demand.
     // A post-change refresh must not be dropped when an older overview request
-    // is still in flight. Queue it so the snapshot is fetched after that request
-    // completes, even while the overview tab remains active.
+    // is still in flight. Queue it so the active tab receives a fresh snapshot.
     await this._load(true, true);
   }
 
@@ -1607,9 +1701,27 @@ class SdmPanel extends HTMLElement {
   _collectValues() {
     const out = {};
     const root = this.shadowRoot.getElementById("dialog");
-    root.querySelectorAll("[data-field]").forEach((el) => {
+    const fields = Array.from(root.querySelectorAll("[data-field]"));
+    const collectedMultiFields = new Set();
+    fields.forEach((el) => {
+      const name = el.dataset.field;
+      if (el.dataset.boolean === "true") {
+        out[name] = Boolean(el.checked);
+        return;
+      }
+      if (el.dataset.multiValue === "true") {
+        if (collectedMultiFields.has(name)) return;
+        collectedMultiFields.add(name);
+        const values = fields
+          .filter((candidate) => candidate.dataset.field === name
+            && candidate.dataset.multiValue === "true" && candidate.checked)
+          .map((candidate) => String(candidate.value || "").trim())
+          .filter(Boolean);
+        if (values.length) out[name] = values;
+        return;
+      }
       const value = (el.value || "").trim();
-      if (value !== "") out[el.dataset.field] = value;
+      if (value !== "") out[name] = value;
     });
     return out;
   }
@@ -1645,7 +1757,7 @@ class SdmPanel extends HTMLElement {
     }
     this._dlg = null;
     this._renderDialog();
-    if (["rollback-choice", "rollback-preexisting-choice", "rollback-mode-choice"].includes(dlg?.kind) && this._rollbackChoiceResolver) {
+    if (["rollback-choice", "rollback-preexisting-choice", "rollback-mode-choice", "rollback-missing-components-choice"].includes(dlg?.kind) && this._rollbackChoiceResolver) {
       const resolve = this._rollbackChoiceResolver;
       this._rollbackChoiceResolver = null;
       resolve(null);
@@ -1667,9 +1779,10 @@ class SdmPanel extends HTMLElement {
         type: "smart_device_manager/whole_replacement_preview", parent_id: parentId,
       });
       this._dlg = {
-        kind: "whole-replacement", parentId, preview,
-        candidateEntities: {}, selectedDeviceId: "", busy: false,
-        deviceSearch: "", showOtherDevices: false,
+        kind: preview.replacement_kind === "zigbee_button"
+          ? "whole-replacement-button" : "whole-replacement",
+        parentId, preview, candidateEntities: {}, actionMapping: {},
+        selectedDeviceId: "", busy: false, deviceSearch: "", showOtherDevices: false,
       };
       this._renderDialog();
     } catch (err) {
@@ -1695,9 +1808,45 @@ class SdmPanel extends HTMLElement {
     }
   }
 
+  async _applySourceRename(logicalId, sourceRole, oldEntityId, newEntityId, registryEntryId) {
+    if (!logicalId || !sourceRole || !oldEntityId || !newEntityId || !registryEntryId) return;
+    if (!window.confirm(
+      "Bevestig de hernoeming van de fysieke bron?\n\n" +
+      oldEntityId + " → " + newEntityId +
+      "\n\nAlleen de SDM-bronverwijzing wordt aangepast. De logische SDM-entity-ID blijft behouden."
+    )) return;
+    try {
+      await this._hass.callWS({
+        type: "smart_device_manager/source_rename_apply",
+        logical_id: logicalId,
+        source_role: sourceRole,
+        old_entity_id: oldEntityId,
+        new_entity_id: newEntityId,
+        registry_entry_id: registryEntryId,
+      });
+      this._showToast("De fysieke bronverwijzing is bijgewerkt. De SDM-identiteit is behouden.");
+      await this._load(true, true);
+    } catch (err) {
+      this._showToast("Hernoeming niet toegepast: " + String(err?.message || err?.code || "onbekende fout"));
+      await this._load(true, true);
+    }
+  }
+
   async _applyWholeReplacement() {
     const dlg = this._dlg;
-    if (!dlg || dlg.kind !== "whole-replacement" || dlg.busy || !dlg.selectedDeviceId) return;
+    const isButton = dlg?.kind === "whole-replacement-button";
+    if (!dlg || (!isButton && dlg.kind !== "whole-replacement") || dlg.busy || !dlg.selectedDeviceId) return;
+    if (isButton) {
+      const selectedActions = Object.values(dlg.actionMapping || {}).filter(Boolean);
+      if (!selectedActions.length) return;
+      if (new Set(selectedActions).size !== selectedActions.length) {
+        this._showToast("Elke fysieke actie kan maar aan één bestaand SDM-eventtype worden gekoppeld.");
+        return;
+      }
+      if (!window.confirm("Bevestig de vervanging van deze fysieke Zigbee-knop. De bestaande SDM-eventtypes en entity-ID blijven behouden; niet gekoppelde nieuwe acties worden genegeerd.")) return;
+      await this._commitWholeReplacement([]);
+      return;
+    }
     const missingIds = (dlg.preview?.capabilities || [])
       .filter((item) => !dlg.candidateEntities?.[item.logical_id])
       .map((item) => item.logical_id).sort();
@@ -1723,7 +1872,18 @@ class SdmPanel extends HTMLElement {
         type: "smart_device_manager/whole_replacement_apply",
         parent_id: dlg.parentId, candidate_device_id: dlg.selectedDeviceId,
         preview_token: dlg.preview.preview_token,
-        candidate_entities: dlg.candidateEntities, missing_capability_ids: skipped,
+        candidate_entities: dlg.preview?.replacement_kind === "zigbee_button" ? {} : dlg.candidateEntities,
+        missing_capability_ids: skipped,
+        ...(dlg.preview?.replacement_kind === "zigbee_button" ? {
+          button_action_mapping: {
+            ...Object.fromEntries(
+              Object.entries(dlg.actionMapping || {})
+                .filter(([logicalType, action]) => logicalType && action)
+                .map(([logicalType, action]) => [action, logicalType])
+            ),
+          },
+          button_new_event_types: dlg.newActions || [],
+        } : {}),
         ...(skipped.length ? { missing_action: "keep" } : {}),
       });
       this._dlg = null;
@@ -1856,7 +2016,12 @@ class SdmPanel extends HTMLElement {
     const help = name === "event_map" ? this.t("h_event_map") : "";
     const selector = field.selector || {};
     let control;
-    if (selector.entity) {
+    if (selector.boolean) {
+      const checked = value === true || value === "true";
+      control = `<input type="checkbox" class="source-visibility-toggle"
+        role="switch" aria-label="${esc(label)}" data-field="${esc(name)}"
+        data-boolean="true" ${checked ? "checked" : ""}>`;
+    } else if (selector.entity) {
       // A custom, touch-sized option list avoids native picker inconsistencies in
       // Android WebView/Companion. Search filters the already-rendered options
       // without rebuilding the dialog or stealing focus from the search field.
@@ -1883,9 +2048,19 @@ class SdmPanel extends HTMLElement {
         </div>` : ""}`;
     } else if (selector.select) {
       const options = (selector.select.options || []).map((o) => (typeof o === "string" ? { value: o, label: o } : o));
-      control = `<select class="inp" data-field="${esc(name)}">
-        ${field.required ? "" : `<option value=""></option>`}
-        ${options.map((o) => `<option value="${esc(o.value)}" ${String(value) === String(o.value) ? "selected" : ""}>${esc(o.label || o.value)}</option>`).join("")}</select>`;
+      if (selector.select.multiple) {
+        const selectedValues = Array.isArray(value) ? value.map(String) : (value ? [String(value)] : []);
+        control = `<div class="multi-select-options" role="group" aria-label="${esc(label)}">
+          ${options.map((o) => `<label class="multi-select-option" style="display:flex;align-items:center;gap:10px;padding:7px 2px;cursor:pointer">
+            <input type="checkbox" data-field="${esc(name)}" data-multi-value="true" value="${esc(o.value)}" ${selectedValues.includes(String(o.value)) ? "checked" : ""}>
+            <span>${esc(o.label || o.value)}</span>
+          </label>`).join("")}
+        </div>`;
+      } else {
+        control = `<select class="inp" data-field="${esc(name)}">
+          ${field.required ? "" : `<option value=""></option>`}
+          ${options.map((o) => `<option value="${esc(o.value)}" ${String(value) === String(o.value) ? "selected" : ""}>${esc(o.label || o.value)}</option>`).join("")}</select>`;
+      }
     } else if (selector.text && selector.text.multiline) {
       control = `<textarea class="inp" data-field="${esc(name)}" spellcheck="false">${esc(value)}</textarea>`;
     } else {
@@ -1953,6 +2128,27 @@ class SdmPanel extends HTMLElement {
         </div></div></div>`;
       return;
     }
+    if (dlg.kind === "rollback-missing-components-choice") {
+      const rows = (dlg.items || []).map((item) => `<div class="mig-item">
+        <span style="min-width:0;flex:1">
+          <strong>${esc(item.name || item.config_entry_id || "Onbekend onderdeel")}</strong><br>
+          <span class="muted small">${esc(item.component || "onderdeel")} · ${esc(item.reason || "niet beschikbaar")}</span><br>
+          <code>${esc(item.config_entry_id || "")}</code>
+          <button class="btn small" data-action="rollback-missing-open-integrations" data-value="${esc(item.url || "/config/integrations")}">Open Home Assistant-integraties</button>
+        </span>
+      </div>`).join("");
+      host.innerHTML = `<div class="overlay"><div class="dialog" role="dialog" aria-modal="true">
+        <h2>${this._lang === "nl" ? "Onderdelen ontbreken bij rollback" : "Rollback components are missing"}</h2>
+        <p class="desc">${this._lang === "nl"
+          ? "De volgende groepen bestaan niet meer in Home Assistant en kunnen niet automatisch worden hersteld. Je kunt deze onderdelen overslaan en de overige onderdelen terugzetten, of de volledige rollback annuleren."
+          : "The following groups no longer exist in Home Assistant and cannot be restored automatically. You can skip these components and restore the remaining items, or cancel the entire rollback."}</p>
+        <div class="mig-items">${rows}</div>
+        <div class="dlg-foot">
+          <button class="btn" data-action="rollback-missing-cancel">${this._lang === "nl" ? "Rollback annuleren" : "Cancel rollback"}</button>
+          <button class="btn primary" data-action="rollback-missing-skip">${this._lang === "nl" ? "Ontbrekende onderdelen overslaan" : "Skip missing components"}</button>
+        </div></div></div>`;
+      return;
+    }
     if (dlg.kind === "replacement-missing") {
       const capabilityRows = (dlg.capabilities || []).map((item) => {
         const selected = dlg.candidateEntities?.[item.logical_id] || "";
@@ -2006,6 +2202,76 @@ class SdmPanel extends HTMLElement {
         '<button class="btn primary" data-action="whole-replacement-keep" ' +
         (dlg.busy ? 'disabled' : '') + '>' + (dlg.busy ? esc(this.t("busy")) : 'Bewaren en vervangen') +
         '</button></div></div></div>';
+      return;
+    }
+    if (dlg.kind === "whole-replacement-button") {
+      if (dlg.loading) {
+        host.innerHTML = '<div class="overlay"><div class="dialog" role="dialog"><h2>Zigbee-knop vervangen</h2><p class="desc">Actuele Zigbee2MQTT-inventaris laden…</p></div></div>';
+        return;
+      }
+      const preview = dlg.preview || {};
+      const devices = preview.devices || [];
+      const device = devices.find((item) => item.device_id === dlg.selectedDeviceId);
+      const deviceOptions = devices.map((item) =>
+        '<option value="' + esc(item.device_id) + '" ' +
+        (dlg.selectedDeviceId === item.device_id ? 'selected' : '') + '>' +
+        esc(item.name) + ' · ' + esc([item.manufacturer, item.model].filter(Boolean).join(' ')) +
+        ' · IEEE ' + esc(item.device_id) + ' · ' + item.actions.length + ' acties</option>'
+      ).join('');
+      const eventTypes = preview.capabilities?.[0]?.event_types || [];
+      const rows = eventTypes.map((logicalType) => {
+        const selected = dlg.actionMapping?.[logicalType] || '';
+        const options = (device?.actions || []).map((action) =>
+          '<option value="' + esc(action) + '" ' + (selected === action ? 'selected' : '') + '>' +
+          esc(action) + '</option>'
+        ).join('');
+        return '<div class="mig-item"><span style="min-width:0;flex:1"><strong>' + esc(logicalType) +
+          '</strong><br><span class="muted small">Bestaand SDM-eventtype</span>' +
+          '<select data-whole-replacement-action="' + esc(logicalType) +
+          '" style="display:block;width:100%;margin-top:8px"><option value="">Niet koppelen</option>' +
+          options + '</select></span></div>';
+      }).join('');
+      const mappedActions = new Set(Object.values(dlg.actionMapping || {}));
+      const extraActions = (device?.actions || []).filter((action) =>
+        !mappedActions.has(action) && !eventTypes.includes(action)
+      );
+      const newActionRows = extraActions.map((action) =>
+        '<label class="mig-item"><input type="checkbox" data-whole-replacement-new-action="' +
+        esc(action) + '" ' + ((dlg.newActions || []).includes(action) ? 'checked' : '') +
+        '><span style="min-width:0;flex:1"><strong>' + esc(action) +
+        '</strong><br><span class="muted small">Maak expliciet een nieuw SDM-eventtype aan</span></span></label>'
+      ).join('');
+      const errorNotice = dlg.error
+        ? '<p class="banner" role="alert">Vervanging niet uitgevoerd · ' +
+          esc(dlg.error.code) + (dlg.error.message ? ': ' + esc(dlg.error.message) : '') + '</p>'
+        : '';
+      const mappingCount = Object.values(dlg.actionMapping || {}).filter(Boolean).length
+        + (dlg.newActions || []).length;
+      const directReferences = preview.direct_physical_references || {};
+      const directReferenceRows = Object.entries(directReferences).flatMap(([kind, items]) =>
+        (items || []).map((item) => '<div class="mig-item"><span style="min-width:0;flex:1"><strong>' +
+          esc(item.name || item.entity_id) + '</strong><br><span class="muted small">' + esc(kind) +
+          (item.openen ? ' · ' + esc(item.openen) : '') + '</span></span></div>')
+      ).join('');
+      const directReferenceEmpty = preview.direct_reference_scan_available
+        ? 'Geen rechtstreekse automatisering- of scriptverwijzingen gevonden.'
+        : 'Niet volledig te controleren: de oude knop heeft geen Home Assistant device-registry-koppeling.';
+      host.innerHTML = '<div class="overlay"><div class="dialog" role="dialog" aria-modal="true">'
+        '<h2>Zigbee-knop vervangen</h2>' + errorNotice +
+        '<p class="desc">Selecteer één andere fysieke Zigbee2MQTT-knop. Koppel daarna de acties aan de bestaande SDM-eventtypes. De logische eventtypes en entity-ID blijven ongewijzigd. Acties die je niet koppelt, worden genegeerd; er worden geen nieuwe SDM-functies aangemaakt. Er is geen automatische overname of reservebron. Rechtstreekse automatisering- en scriptverwijzingen naar de oude fysieke knop worden hieronder gemeld, maar niet automatisch herschreven.</p>' +
+        '<label class="muted small">Nieuwe fysieke Zigbee-knop</label>' +
+        '<select data-whole-replacement-device style="width:100%;margin-top:6px">' +
+        '<option value="">Kies een knop…</option>' + deviceOptions + '</select>' +
+        (device ? '<h3>Actiemapping</h3><div class="mig-items">' + rows + '</div>' +
+          '<h4>Extra fysieke acties</h4>' +
+          (newActionRows || '<p class="muted small">Geen extra fysieke acties.</p>') :
+          (devices.length ? '' : '<p class="muted small">Geen andere beschikbare Zigbee-knoppen met acties gevonden.</p>')) +
+        '<h3>Rechtstreekse verwijzingen naar de oude knop</h3>' +
+        (directReferenceRows || '<p class="muted small">' + esc(directReferenceEmpty) + '</p>') +
+        '<div class="dlg-foot"><button class="btn" data-action="replacement-cancel">Annuleren</button>' +
+        '<button class="btn primary" data-action="whole-replacement-apply" ' +
+        (dlg.busy || !device || !mappingCount ? 'disabled' : '') +
+        '>Vervanging bevestigen</button></div></div></div>';
       return;
     }
     if (dlg.kind === "whole-replacement") {
@@ -2257,21 +2523,29 @@ class SdmPanel extends HTMLElement {
       const rows = (plan.items || []).map((item) => {
         const isDeviceId = item.reference_type === "device_id";
         const isEntityRegistryId = item.reference_type === "entity_registry_id";
-        const sourceLabel = isDeviceId
+        const isButtonTrigger = item.kind === "device_trigger_reference";
+        const triggerField = isButtonTrigger ? String(item.field || "").split(".").pop() : "";
+        const sourceLabel = isButtonTrigger && triggerField === "device_id"
           ? (item.source_device_name || item.entity_id)
-          : isEntityRegistryId
-            ? (item.source_entity_name || item.entity_id)
-            : item.entity_id;
-        const targetLabel = isDeviceId
+          : isDeviceId
+            ? (item.source_device_name || item.entity_id)
+            : isEntityRegistryId
+              ? (item.source_entity_name || item.entity_id)
+              : item.entity_id;
+        const targetLabel = isButtonTrigger && triggerField === "device_id"
           ? (item.target_device_name || item.logical_device || item.target_entity_id)
-          : isEntityRegistryId
-            ? (item.target_entity_name || item.target_entity_id)
-            : (item.replacement || item.reason || "blocked");
-        const referenceLabel = isDeviceId
-          ? (this._lang === "nl" ? "Apparaat-ID" : "Device ID")
-          : isEntityRegistryId
-            ? (this._lang === "nl" ? "Entiteitsregister-ID" : "Entity registry ID")
-            : "";
+          : isDeviceId
+            ? (item.target_device_name || item.logical_device || item.target_entity_id)
+            : isEntityRegistryId
+              ? (item.target_entity_name || item.target_entity_id)
+              : (item.replacement || item.reason || "blocked");
+        const referenceLabel = isButtonTrigger
+          ? (this._lang === "nl" ? "SDM-knoptrigger · " + triggerField : "SDM button trigger · " + triggerField)
+          : isDeviceId
+            ? (this._lang === "nl" ? "Apparaat-ID" : "Device ID")
+            : isEntityRegistryId
+              ? (this._lang === "nl" ? "Entiteitsregister-ID" : "Entity registry ID")
+              : "";
         return `<div class="mig-item">
           <span style="min-width:0;flex:1">
             <strong>${esc(item.path)}:${esc(item.line)}</strong> · ${esc(item.field)}<br>
@@ -2317,6 +2591,34 @@ class SdmPanel extends HTMLElement {
               ? this.t("legacy_device_no_usage")
               : this.t("legacy_device_usage_unavailable")
           ) + '</span>';
+        const migrationReasonLabels = {
+          button_device_action_migration_not_supported: this._lang === "nl"
+            ? "Apparaatacties worden in deze fase niet omgezet."
+            : "Device actions are not migrated in this phase.",
+          button_trigger_platform_unsupported: this._lang === "nl"
+            ? "Deze knoptrigger gebruikt een niet-ondersteund platform."
+            : "This button trigger uses an unsupported platform.",
+          button_trigger_fields_incomplete: this._lang === "nl"
+            ? "De knoptrigger bevat niet alle vereiste velden."
+            : "The button trigger is missing required fields.",
+          button_trigger_action_not_supported: this._lang === "nl"
+            ? "De fysieke knopactie heeft geen overeenkomstig SDM-eventtype."
+            : "The physical button action has no matching SDM event type.",
+          button_event_mapping_invalid: this._lang === "nl"
+            ? "De SDM-knopactiemapping is ongeldig."
+            : "The SDM button action mapping is invalid.",
+          button_trigger_target_ambiguous: this._lang === "nl"
+            ? "Meerdere SDM-knoppen komen overeen met deze trigger."
+            : "Multiple SDM buttons match this trigger.",
+          button_trigger_target_unavailable: this._lang === "nl"
+            ? "De SDM-knop of apparaatregistratie ontbreekt."
+            : "The SDM button or device registry entry is unavailable.",
+          button_trigger_field_not_safely_replaceable: this._lang === "nl"
+            ? "Een triggerwaarde kan niet veilig in YAML worden vervangen."
+            : "A trigger value cannot be safely replaced in YAML.",
+        };
+        const migrationReason = migrationReasonLabels[reference.migration_reason]
+          || reference.migration_reason;
         return '<div class="mig-item"><span style="min-width:0;flex:1">'
           + '<strong>' + esc(reference.path || "YAML") + ':' + esc(reference.line || "?") + '</strong> · '
           + esc(reference.field || "device_id") + '<br>'
@@ -2326,8 +2628,8 @@ class SdmPanel extends HTMLElement {
               : (this._lang === "nl" ? "Apparaat-ID" : "Device ID")
           ) + '</span> '
           + '<code>' + esc(reference.device_id || reference.entity_registry_id || "") + '</code>'
-          + (reference.migration_reason
-            ? '<div class="muted small">' + esc(reference.migration_reason) + '</div>'
+          + (migrationReason
+            ? '<div class="muted small">' + esc(migrationReason) + '</div>'
             : "")
           + '<div class="chips" style="margin-top:6px">' + usage + '</div>'
           + (reference.reference_id
@@ -2422,7 +2724,9 @@ class SdmPanel extends HTMLElement {
     else if (plan.dashboard_scan_status !== "complete") warnings.push(this.t("mig_device_dashboard_blocked", { n: plan.dashboard_blocked || 1 }));
     else if (plan.dashboard_blocked) warnings.push(this.t("mig_device_dashboard_blocked", { n: plan.dashboard_blocked }));
       if (plan.blocked) warnings.push(this.t("mig_device_blocked", { n: plan.blocked }));
-      const preexistingReferenceCount = Number(plan.preexisting_sdm_reference_count || 0);
+      const preexistingReferenceCount =
+        Number(plan.preexisting_sdm_reference_count || 0) +
+        Number(plan.dashboard_preexisting_sdm_reference_count || 0);
       if (preexistingReferenceCount > 0) warnings.push(
         this.t("mig_preexisting_sdm_notice", { n: preexistingReferenceCount })
       );
@@ -2441,11 +2745,13 @@ class SdmPanel extends HTMLElement {
       const selectedYamlCount = readyYamlCount;
       const readyCount = selectedYamlCount
         + selectedGroupCount + selectedDashboardCount;
+      const noOpPlan = !dlg.partialMigration &&
+        plan.status === "nothing_to_migrate" && plan.total === 0;
       const applySafe = dlg.partialMigration
         ? plan.partial_migration === true && readyCount > 0 &&
           plan.preexisting_sdm_reference_scan_complete !== false &&
           !(plan.invalid_skip_dynamic_reference_ids || []).length
-        : safe;
+        : safe && (readyCount > 0 || noOpPlan);
       const hasPartialChild = (this._data?.logical_devices || []).some(
         (device) => device.partial_migration === true &&
           device.origin_source_id === dlg.logicalId
@@ -2486,7 +2792,7 @@ class SdmPanel extends HTMLElement {
           <button class="btn" data-action="dlg-cancel" ${dlg.busy ? "disabled" : ""}>${dlg.busy ? this.t("busy") : this.t("cancel")}</button>
           ${partialAvailable ? "<button class=\"btn\" data-action=\"migration-partial-create\" " + (dlg.busy ? "disabled" : "") + ">" + this.t("mig_partial_create") + "</button>" : ""}
           <button class="btn primary" data-action="migration-device-apply"
-            ${!applySafe || readyCount === 0 || dlg.busy ? "disabled" : ""}>${dlg.busy ? this.t("busy") : this.t(dlg.capabilityOnly ? "mig_source_apply" : "mig_device_apply")}</button>
+            ${!applySafe || (dlg.partialMigration && readyCount === 0) || dlg.busy ? "disabled" : ""}>${dlg.busy ? this.t("busy") : this.t(noOpPlan ? "mig_device_noop_apply" : dlg.capabilityOnly ? "mig_source_apply" : "mig_device_apply")}</button>
         </div></div></div>`;
       return;
     }
@@ -2583,6 +2889,18 @@ class SdmPanel extends HTMLElement {
       this._tab = value;
       this._saveTab();
       this._renderAll();
+      const needsLogicalDetails = (
+        value === "logical" || value === "history"
+      ) && this._data?.logical_details_loaded !== true;
+      const needsDiscovery = (
+        value === "migration" || value === "groups"
+      ) && this._data?.discovery_loaded !== true;
+      const needsLogbook = (
+        value === "logbook" || value === "recovery"
+      ) && this._data?.logbook_loaded !== true;
+      if (needsLogicalDetails || needsDiscovery || needsLogbook) {
+        void this._load(true);
+      }
     }
     else if (action === "refresh") this._load();
     else if (action === "recovery-notice-dismiss") {
@@ -2655,6 +2973,9 @@ class SdmPanel extends HTMLElement {
     else if (action === "replacement-accept") this._applyReplacement(
       el.dataset.logical, el.dataset.role, el.dataset.source, el.dataset.candidate
     );
+    else if (action === "source-rename-accept") this._applySourceRename(
+      el.dataset.logical, el.dataset.role, el.dataset.old, el.dataset.new, el.dataset.registryId
+    );
     else if (action === "replacement-keep") this._finishReplacement("keep");
     else if (action === "replacement-cancel") this._closeDialog();
     else if (action === "rollback-artifacts-keep") this._resolveRollbackChoice(true);
@@ -2668,6 +2989,22 @@ class SdmPanel extends HTMLElement {
     else if (action === "rollback-preexisting-restore") this._resolveRollbackChoice(true);
     else if (action === "rollback-preexisting-keep") this._resolveRollbackChoice(false);
     else if (action === "rollback-preexisting-cancel") this._resolveRollbackChoice(null);
+    else if (action === "rollback-missing-skip") this._resolveRollbackChoice(true);
+    else if (action === "rollback-missing-cancel") this._resolveRollbackChoice(null);
+    else if (action === "rollback-missing-open-integrations") {
+      this._resolveRollbackChoice(null);
+      this._navigate(value || "/config/integrations");
+    }
+    else if (action === "source-visibility") this._setSourceVisibility(
+      el.dataset.logical, el.dataset.entity, el.dataset.hidden === "true"
+    );
+    else if (action === "source-visibility-all") {
+      const parentId = el.dataset.parent;
+      const devices = (this._data.logical_devices || []).filter((device) =>
+        (device.parent_id || device.id) === parentId
+      );
+      this._setDeviceSourceVisibility(devices, parentId, el.dataset.hidden === "true");
+    }
     else if (action === "device-ignore") this._setDeviceIgnored(
       el.dataset.deviceId, el.dataset.name, el.dataset.ignored === "true"
     );
@@ -2757,13 +3094,39 @@ class SdmPanel extends HTMLElement {
 
   _onChange(ev) {
     const input = ev.target;
-        if (input?.dataset?.wholeReplacementDevice !== undefined && this._dlg?.kind === "whole-replacement") {
+        if (input?.dataset?.wholeReplacementDevice !== undefined &&
+      ["whole-replacement", "whole-replacement-button"].includes(this._dlg?.kind)) {
       this._dlg.selectedDeviceId = input.value || "";
       this._dlg.candidateEntities = {};
       const device = (this._dlg.preview?.devices || []).find((item) => item.device_id === input.value);
-      for (const capability of (device?.capabilities || [])) {
-        if (capability.candidates?.length === 1) this._dlg.candidateEntities[capability.logical_id] = capability.candidates[0].entity_id;
+      if (this._dlg.kind === "whole-replacement-button") {
+        const defaults = {};
+        for (const [action, logicalType] of Object.entries(this._dlg.preview?.current_action_map || {})) {
+          if (device?.actions?.includes(action) && !defaults[logicalType]) defaults[logicalType] = action;
+        }
+        this._dlg.actionMapping = defaults;
+        this._dlg.newActions = [];
+      } else {
+        for (const capability of (device?.capabilities || [])) {
+          if (capability.candidates?.length === 1) this._dlg.candidateEntities[capability.logical_id] = capability.candidates[0].entity_id;
+        }
       }
+      this._renderDialog();
+      return;
+    }
+    if (input?.dataset?.wholeReplacementAction && this._dlg?.kind === "whole-replacement-button") {
+      if (input.value) {
+        this._dlg.actionMapping[input.dataset.wholeReplacementAction] = input.value;
+        this._dlg.newActions = (this._dlg.newActions || []).filter((action) => action !== input.value);
+      } else delete this._dlg.actionMapping[input.dataset.wholeReplacementAction];
+      this._renderDialog();
+      return;
+    }
+    if (input?.dataset?.wholeReplacementNewAction && this._dlg?.kind === "whole-replacement-button") {
+      const selected = new Set(this._dlg.newActions || []);
+      if (input.checked) selected.add(input.dataset.wholeReplacementNewAction);
+      else selected.delete(input.dataset.wholeReplacementNewAction);
+      this._dlg.newActions = [...selected];
       this._renderDialog();
       return;
     }
@@ -3009,7 +3372,7 @@ class SdmPanel extends HTMLElement {
         ${kpi("mdi:zigbee", bridgeUp ? "ok" : "warn", z.inventory_received ? z.device_count : this.t("unknown"), this.t("kpi_zigbee"),
           `${this.t("bridge")}: ${z.mqtt_available ? esc(z.bridge_state || this.t("unknown")) : this.t("mqtt_missing")}${z.version ? " · " + esc(z.version) : ""}`)}
         ${kpi("mdi:progress-check", "info", !d.discovery_loaded || mig.pct === null ? "–" : `${mig.pct}%`, this.t("kpi_migration"),
-          !d.discovery_loaded ? this.t("loading") : (mig.total ? this.t("kpi_migration_sub", { a: mig.viaSdm, b: mig.total }) : this.t("kpi_migration_none")))}
+          !d.discovery_loaded ? this.t("inventory_not_loaded") : (mig.total ? this.t("kpi_migration_sub", { a: mig.viaSdm, b: mig.total }) : this.t("kpi_migration_none")))}
         ${kpi(worst === "ok" ? "mdi:shield-check" : "mdi:alert-circle", worst, issues.length || "0", this.t("kpi_issues"),
           issues.length ? "" : this.t("kpi_issues_none"))}
       </div>
@@ -3033,23 +3396,35 @@ class SdmPanel extends HTMLElement {
   // ---------------------------------------------------------------- vervangingsdetectie
   _replacementBlock() {
     const proposals = this._data.replacement_suggestions || [];
-    if (!proposals.length) return "";
+    const renames = this._data.source_rename_suggestions || [];
+    if (!proposals.length && !renames.length) return "";
     return `<div class="card">
-      <h2>Vervangingsvoorstellen</h2>
-      <p class="muted small">SDM heeft mogelijke vervangers gevonden. Er verandert niets voordat je een voorstel bevestigt.</p>
-      ${proposals.map((p) => `<div class="todo">
-        <div><div class="name-cell">${esc(p.logical_name)} · ${esc(this.t(p.source_role))}</div>
-          <div class="muted small">Huidige bron: ${esc(p.source_entity)}</div>
-          ${p.candidates.map((candidate) => `<div class="src">
-            <span class="id">${esc(candidate.name || candidate.entity_id)}</span>
-            <span class="chip neutral">${esc(candidate.reason)}</span>
-            <button class="btn small primary" data-action="replacement-accept"
-              data-logical="${esc(p.logical_id)}" data-role="${esc(p.source_role)}"
-              data-source="${esc(p.source_entity)}" data-candidate="${esc(candidate.entity_id)}">
-              Koppeling vervangen
-            </button>
-          </div>`).join("")}
-        </div></div>`).join("")}
+      ${renames.length ? `<h2>Hernoemde fysieke bronnen</h2>
+        <p class="muted small">Home Assistant heeft een entity_id gewijzigd. SDM heeft dezelfde registry-identiteit herkend. De bron blijft ongewijzigd totdat je de nieuwe ID expliciet bevestigt.</p>
+        ${renames.map((item) => `<div class="todo">
+          <div><div class="name-cell">${esc(item.logical_name)} · ${item.source_role === "fallback" ? "reservebron" : "hoofdbron"}</div>
+            <div class="muted small">Oud: <code>${esc(item.old_entity_id)}</code></div>
+            <div class="muted small">Nieuw: <code>${esc(item.new_entity_id)}</code></div>
+            <button class="btn small primary" data-action="source-rename-accept"
+              data-logical="${esc(item.logical_id)}" data-role="${esc(item.source_role)}"
+              data-old="${esc(item.old_entity_id)}" data-new="${esc(item.new_entity_id)}"
+              data-registry-id="${esc(item.registry_entry_id)}">Nieuwe entity_id bevestigen</button>
+          </div></div>`).join("")}` : ""}
+      ${proposals.length ? `<h2>Vervangingsvoorstellen</h2>
+        <p class="muted small">SDM heeft mogelijke vervangers gevonden. Er verandert niets voordat je een voorstel bevestigt.</p>
+        ${proposals.map((p) => `<div class="todo">
+          <div><div class="name-cell">${esc(p.logical_name)} · ${esc(this.t(p.source_role))}</div>
+            <div class="muted small">Huidige bron: ${esc(p.source_entity)}</div>
+            ${p.candidates.map((candidate) => `<div class="src">
+              <span class="id">${esc(candidate.name || candidate.entity_id)}</span>
+              <span class="chip neutral">${esc(candidate.reason)}</span>
+              <button class="btn small primary" data-action="replacement-accept"
+                data-logical="${esc(p.logical_id)}" data-role="${esc(p.source_role)}"
+                data-source="${esc(p.source_entity)}" data-candidate="${esc(candidate.entity_id)}">
+                Koppeling vervangen
+              </button>
+            </div>`).join("")}
+          </div></div>`).join("")}` : ""}
     </div>`;
   }
 
@@ -3194,6 +3569,68 @@ class SdmPanel extends HTMLElement {
       this._showReplacementError(err);
       await this._load(true);
     }
+  }
+
+  async _setSourceVisibility(logicalId, entityId, hidden) {
+    if (!logicalId || !entityId) return;
+    if (hidden && !window.confirm(this.t("source_hide_confirm"))) return;
+    try {
+      const result = await this._hass.callWS({
+        type: "smart_device_manager/source_visibility",
+        logical_id: logicalId,
+        entity_id: entityId,
+        hidden,
+      });
+      if (result?.success !== true) throw new Error("source_visibility_not_confirmed");
+      await this._load(true, true);
+    } catch (err) {
+      this._showToast(this.t("source_visibility_failed") + " " + String(err?.message || err?.code || ""));
+      await this._load(true, true);
+    }
+  }
+
+  _sourceVisibilityControl(devices, parentId) {
+    const sources = [...new Map((devices || []).flatMap((device) =>
+      (device.sources || [])
+        .filter((source) => source.kind === "entity" && source.can_toggle_visibility)
+        .map((source) => [source.id, { ...source, logical_id: device.id }])
+    )).values()];
+    if (!sources.length) return "";
+    const hiddenCount = sources.filter((source) => source.hidden_by_sdm).length;
+    const allHidden = hiddenCount === sources.length;
+    const mixed = hiddenCount > 0 && !allHidden;
+    const nextHidden = !allHidden;
+    const label = this.t(nextHidden ? "source_hide_all" : "source_show_all");
+    const stateLabel = mixed ? this.t("source_mixed") : this.t(allHidden ? "source_hidden" : "source_visible");
+    return `<span class="source-visibility-control source-visibility-master">
+      <span class="muted small">${stateLabel}</span>
+      <button type="button" class="source-visibility-switch" role="switch" aria-checked="${String(allHidden)}"
+        data-mixed="${String(mixed)}" aria-label="${stateLabel}. ${label}" title="${label}" data-action="source-visibility-all"
+        data-parent="${esc(parentId)}" data-hidden="${nextHidden ? "true" : "false"}"></button>
+    </span>`;
+  }
+
+  async _setDeviceSourceVisibility(devices, parentId, hidden) {
+    const sources = [...new Map((devices || []).flatMap((device) =>
+      (device.sources || [])
+        .filter((source) => source.kind === "entity" && source.can_toggle_visibility
+          && (hidden ? !source.hidden_by_sdm : source.hidden_by_sdm))
+        .map((source) => [source.id, { ...source, logical_id: device.id }])
+    )).values()];
+    if (!sources.length) return;
+    if (hidden && !window.confirm(this.t("source_hide_all_confirm"))) return;
+    try {
+      const result = await this._hass.callWS({
+        type: "smart_device_manager/source_visibility",
+        parent_id: parentId,
+        hidden,
+      });
+      if (result?.success !== true) throw new Error("source_visibility_not_confirmed");
+      this._showToast(hidden ? this.t("source_hidden") : this.t("source_visible"));
+    } catch (_err) {
+      this._showToast(this.t("source_visibility_failed"));
+    }
+    await this._load(true, true);
   }
 
   async _setDeviceIgnored(deviceId, name, ignored) {
@@ -3447,7 +3884,10 @@ class SdmPanel extends HTMLElement {
         cls = !up ? "err" : isActive ? "ok" : "neutral";
       }
       const ignored = s.ignored ? `<span class="chip warn">${this.t("zigbee_ignored")}</span>` : "";
-      return `<span class="source-summary-item"><span class="source-summary-name" title="${esc(s.name || s.id)}">${esc(s.name || s.id)}</span><span class="chip ${cls}">${esc(stateText)}</span>${ignored}</span>`;
+      const visibilitySummary = s.kind === "entity" && s.entity_hidden
+        ? `<span class="chip neutral">${this.t(s.hidden_by_sdm ? "source_hidden" : "source_hidden_external")}</span>`
+        : s.can_toggle_visibility ? `<span class="chip neutral">${this.t("source_visible")}</span>` : "";
+      return `<span class="source-summary-item"><span class="source-summary-name" title="${esc(s.name || s.id)}">${esc(s.name || s.id)}</span><span class="chip ${cls}">${esc(stateText)}</span>${ignored}${visibilitySummary}</span>`;
     }).join("");
     const ignoreActions = device.sources.filter((s) => s.device_id).map((s) =>
       `<button class="btn link source-ignore-action" data-action="device-ignore" data-device-id="${esc(s.device_id)}" data-name="${esc(s.name || s.id || "")}" data-ignored="${s.ignored ? "false" : "true"}">${this.t(s.ignored ? "zigbee_restore" : "zigbee_ignore")}</button>`
@@ -3504,9 +3944,14 @@ class SdmPanel extends HTMLElement {
       cls = !up ? "err" : isActive ? "ok" : "neutral";
       const ignored = s.ignored ? `<span class="chip warn">${this.t("zigbee_ignored")}</span>` : "";
       const ignore = s.device_id ? `<button class="btn link" data-action="device-ignore" data-device-id="${esc(s.device_id)}" data-name="${esc(s.name)}" data-ignored="${s.ignored ? "false" : "true"}">${this.t(s.ignored ? "zigbee_restore" : "zigbee_ignore")}</button>` : "";
+      const visibility = s.entity_hidden && !s.can_toggle_visibility
+        ? `<span class="chip neutral">${this.t("source_hidden_external")}</span>` : "";
+      const visibilityControl = s.kind === "entity" && s.can_toggle_visibility
+        ? `<span class="source-visibility-control"><span class="muted small">${this.t(s.hidden_by_sdm ? "source_hidden" : "source_hide")}</span><button type="button" class="source-visibility-switch" role="switch" aria-checked="${s.hidden_by_sdm ? "true" : "false"}" aria-label="${this.t(s.hidden_by_sdm ? "source_show" : "source_hide")}" data-action="source-visibility" data-logical="${esc(device.id)}" data-entity="${esc(s.id)}" data-hidden="${s.hidden_by_sdm ? "false" : "true"}"></button></span>`
+        : "";
       return `<div class="src"><span class="role">${this.t(s.role)}</span>
         <span class="id" data-action="more-info" data-value="${esc(s.id)}">${esc(s.id)}</span>
-        <span class="chip ${cls}">${isActive ? this.t("active") + " · " : ""}${esc(stateText)}</span>${ignored}${ignore}</div>`;
+        <span class="chip ${cls}">${isActive ? this.t("active") + " · " : ""}${esc(stateText)}</span>${ignored}${ignore}${visibility}${visibilityControl}</div>`;
     }).join("");
   }
 
@@ -3571,6 +4016,17 @@ class SdmPanel extends HTMLElement {
       migrationAction = `<button class="btn small" data-action="migration-source" data-value="${esc(device.id)}">${this.icon("mdi:auto-fix", 16)} ${this.t("mig_source")}</button>`;
     }
     const parentId = device.parent_id || device.id;
+    const hasDeviceMigrationSource = device.sources.some((source) =>
+      !source.ignored && (
+        source.kind === "entity" ||
+        (device.type === "button" && source.kind === "zigbee")
+      )
+    );
+    const deviceMigrationAction = options.showDeviceMigration && !recovery
+      && device.entity_id
+      && hasDeviceMigrationSource
+      ? `<button class="btn small" data-action="migration-device" data-value="${esc(device.id)}" data-name="${esc(device.parent_name || device.name)}">${this.icon("mdi:auto-fix", 16)} ${this.t("mig_device")}</button>`
+      : "";
     const wholeActions = options.hideWholeActions ? "" : `
       <button class="btn small" data-action="whole-replacement-start" data-value="${esc(parentId)}">${this.icon("mdi:swap-horizontal", 16)} ${this.t("whole_replace")}</button>
       <button class="btn small danger-text" data-action="logical-delete-start" data-value="${esc(parentId)}">${this.icon("mdi:delete-outline", 16)} ${this.t("whole_delete")}</button>`;
@@ -3578,7 +4034,11 @@ class SdmPanel extends HTMLElement {
       <div class="head"><div class="bubble">${this.icon(icon, 24)}</div>
         <div style="flex:1;min-width:0"><div class="name">${esc(device.name)} ${device.partial_migration ? '<span class="chip warn">${this.t("mig_partial_badge")}</span>' : ""}</div>
           <div class="eid" data-action="more-info" data-value="${esc(device.entity_id || "")}">${esc(device.entity_id || "–")}</div></div>
-        <span class="chip ${status.cls}">${status.text}</span></div>
+        <span class="chip ${status.cls}">${status.text}</span>
+        ${options.hideVisibilityControl ? "" : this._sourceVisibilityControl(
+          (this._data.logical_devices || []).filter((item) => (item.parent_id || item.id) === parentId),
+          parentId
+        )}</div>
       ${device.platform === "event" ? "" : `<div class="now"><span class="val state" data-state="${esc(device.entity_id ? (this._state(device.entity_id) || {}).state : "")}">${esc(value)}</span>
         <span class="chip neutral">${esc(this.typeLabel(device.type))}</span></div>`}
       ${device.platform === "event" ? `<div class="now"><span class="chip neutral">${esc(this.typeLabel(device.type))}</span></div>` : ""}
@@ -3589,6 +4049,7 @@ class SdmPanel extends HTMLElement {
       <div class="foot">
         <button class="btn small" data-action="more-info" data-value="${esc(device.entity_id || "")}">${this.icon("mdi:open-in-new", 16)} ${this.t("open_entity")}</button>
         ${migrationAction}
+        ${deviceMigrationAction}
         <button class="btn small" data-action="edit" data-value="${esc(device.id)}">${this.icon("mdi:swap-horizontal", 16)} ${this.t("edit_source")}</button>
         ${wholeActions}
       </div></div>`;
@@ -3613,7 +4074,7 @@ class SdmPanel extends HTMLElement {
       parentGroups.get(parentId).push(device);
     });
     const groupedCards = [...parentGroups.entries()].map(([parentId, children]) => {
-      if (children.length === 1) return this._deviceCard(children[0]);
+      if (children.length === 1) return this._deviceCard(children[0], { showDeviceMigration: true });
       const parentName = children[0].parent_name || children[0].name;
       const expandedKey = `functions:${parentId}`;
       const expanded = this._expanded?.has(expandedKey) === true;
@@ -3633,23 +4094,30 @@ class SdmPanel extends HTMLElement {
             ? `<button class="btn small danger" disabled>${this.icon("mdi:backup-restore", 16)} ${label}</button>`
             : `<button class="btn small danger" data-action="yaml-migration-rollback" data-value="${esc(groupRecovery.id)}">${this.icon("mdi:backup-restore", 16)} ${label}</button>`;
       } else if (children.some((child) => child.entity_id
-        && child.sources.some((source) => source.kind === "entity" && !source.ignored))) {
+        && child.sources.some((source) => !source.ignored && (
+          source.kind === "entity" ||
+          (child.type === "button" && source.kind === "zigbee")
+        )))) {
         deviceMigrationAction = `<button class="btn small" data-action="migration-device" data-value="${esc(children[0].id)}" data-name="${esc(parentName)}">${this.icon("mdi:auto-fix", 16)} ${this.t("mig_device")}</button>`;
       }
       const summaries = children.map((child) =>
         `<span class="function-summary-item"><span class="function-summary-name" title="${esc(child.name)}">${esc(child.name)}</span><span class="muted">${esc(this.typeLabel(child.type))}</span></span>`
       ).join("");
+      const allParentChildren = d.logical_devices.filter((item) =>
+        (item.parent_id || item.id) === parentId
+      );
       return `<div class="card logical-parent-group">
         <div class="head"><div class="bubble">${this.icon("mdi:devices", 22)}</div>
           <div style="flex:1;min-width:0"><div class="name">${esc(parentName)}</div>
           <div class="muted small">${children.length} functies binnen één logisch SDM-apparaat</div></div>
-          <span class="chip neutral">${children.length} functies</span></div>
+          <span class="chip neutral">${children.length} functies</span>
+          ${this._sourceVisibilityControl(allParentChildren, parentId)}</div>
         <button class="source-toggle function-toggle" type="button" data-action="toggle" data-value="${esc(expandedKey)}" aria-expanded="${expanded}">
           <span class="source-toggle-label">Functies</span>
           <span class="function-summary">${summaries}</span>
           ${this.icon(expanded ? "mdi:chevron-up" : "mdi:chevron-down", 18)}
         </button>
-        ${expanded ? `<div class="function-details"><div class="grid devices">${children.map((child) => this._deviceCard(child, { hideMigration: Boolean(groupRecovery), hideWholeActions: true })).join("")}</div></div>` : ""}
+        ${expanded ? `<div class="function-details"><div class="grid devices">${children.map((child) => this._deviceCard(child, { hideMigration: Boolean(groupRecovery), hideWholeActions: true, hideVisibilityControl: true })).join("")}</div></div>` : ""}
         <div class="foot">${deviceMigrationAction}
           <button class="btn small" data-action="whole-replacement-start" data-value="${esc(parentId)}">${this.icon("mdi:swap-horizontal", 16)} ${this.t("whole_replace")}</button>
           <button class="btn small danger-text" data-action="logical-delete-start" data-value="${esc(parentId)}">${this.icon("mdi:delete-outline", 16)} ${this.t("whole_delete")}</button>
@@ -3916,6 +4384,19 @@ class SdmPanel extends HTMLElement {
     const selectedDashboardCount = Number(plan.dashboard_ready || 0);
     const selectedGroupCount = Number(plan.group_reference_ready ?? plan.group_ready ?? 0);
     const selectedReadyCount = selectedYamlCount + selectedGroupCount + selectedDashboardCount;
+    const hasPreexistingSdmDeviceReferences =
+      Array.isArray(plan.preexisting_sdm_device_references) &&
+      plan.preexisting_sdm_device_references.length > 0;
+    const preexistingSdmReferenceCount =
+      Number(plan.preexisting_sdm_reference_count || 0) +
+      Number(plan.dashboard_preexisting_sdm_reference_count || 0);
+    const noOpMigration = !dlg.partialMigration &&
+      plan.status === "nothing_to_migrate" &&
+      selectedReadyCount === 0 && plan.total === 0;
+    const preexistingOnlyMigration = !dlg.partialMigration &&
+      plan.status === "nothing_to_migrate" &&
+      selectedReadyCount === 0 && plan.total === 0 &&
+      (preexistingSdmReferenceCount > 0 || hasPreexistingSdmDeviceReferences);
     if (
       (dlg.partialMigration
         ? plan.status !== "ready_for_review"
@@ -3924,7 +4405,7 @@ class SdmPanel extends HTMLElement {
           || pendingLegacyReferences > 0
           || Number(plan.legacy_device_references_pending || 0) > 0
           || (plan.invalid_skip_dynamic_reference_ids || []).length > 0
-        : plan.status !== "ready_for_review"
+        : (plan.status !== "ready_for_review" && !noOpMigration && !preexistingOnlyMigration)
           || plan.blocked > 0
           || Number(plan.legacy_device_references_pending || 0) > 0
           || pendingLegacyReferences > 0
@@ -3936,11 +4417,13 @@ class SdmPanel extends HTMLElement {
           || Number(plan.unresolved_dynamic_references || 0) > 0
           || (plan.dynamic_references || []).length > 0
           || (plan.invalid_skip_dynamic_reference_ids || []).length > 0
-          || !selectedReadyCount)
+          || (!selectedReadyCount && plan.total !== 0))
     ) return;
-    if (!window.confirm(this.t(dlg.partialMigration
-      ? "mig_partial_confirm"
-      : dlg.capabilityOnly ? "mig_source_confirm" : "mig_device_confirm"))) return;
+    if (!window.confirm(this.t(noOpMigration
+      ? "mig_device_noop_confirm"
+      : dlg.partialMigration
+        ? "mig_partial_confirm"
+        : dlg.capabilityOnly ? "mig_source_confirm" : "mig_device_confirm"))) return;
     dlg.busy = true;
     this._renderDialog();
     const migrationStartedAt = Date.now();
@@ -3960,7 +4443,7 @@ class SdmPanel extends HTMLElement {
       if (this._dlg === dlg) {
         this._dlg = null;
         this._renderDialog();
-        this._showToast(this.t("mig_device_success"));
+        this._showToast(this.t(result.no_op ? "mig_device_noop_success" : "mig_device_success"));
       }
       // A device migration changes the static YAML/dashboard/group inventory.
       // Force a fresh discovery even if the active tab changed while the dialog
@@ -4037,6 +4520,17 @@ class SdmPanel extends HTMLElement {
     });
   }
 
+  _askMissingRollbackComponentsChoice(items) {
+    this._dlg = {
+      kind: "rollback-missing-components-choice",
+      items: Array.isArray(items) ? items : [],
+    };
+    this._renderDialog();
+    return new Promise((resolve) => {
+      this._rollbackChoiceResolver = resolve;
+    });
+  }
+
   _isFullyVerifiedRollback(verification) {
     if (!verification || verification.success !== true) return false;
     if (Array.isArray(verification.failed_files) && verification.failed_files.length) return false;
@@ -4055,7 +4549,7 @@ class SdmPanel extends HTMLElement {
       if (!Array.isArray(verification.component_results)
         || !verification.component_results.length
         || verification.component_results.some((item) =>
-          !item || !["restored", "skipped"].includes(item.status)
+          !item || !["restored", "skipped", "unchanged"].includes(item.status)
         )) return false;
     }
     return true;
@@ -4079,6 +4573,19 @@ class SdmPanel extends HTMLElement {
     if (Number.isInteger(transaction.backup_count) && transaction.backup_count <= 0) return false;
     if (["backed_up", "applying", "verified", "rollback_pending", "failed"].includes(transaction.status)) return true;
     return transaction.status === "rolled_back" && !this._isTerminalRollback(transaction);
+  }
+
+  _needsRecoveryAction(transaction) {
+    if (!transaction || transaction.rollback_in_progress === true) return false;
+    // A successful migration remains rollback-capable, but that is an option,
+    // not work the user must perform. Only an incomplete rollback that can be
+    // retried contributes to the "Action needed" counter.
+    if (transaction.status === "rollback_pending") {
+      return this._canRetryRollback(transaction);
+    }
+    return transaction.status === "rolled_back"
+      && !this._isTerminalRollback(transaction)
+      && this._canRetryRollback(transaction);
   }
 
   async _rollbackYamlMigration(transactionId, { preserveArtifacts = false } = {}) {
@@ -4136,6 +4643,20 @@ class SdmPanel extends HTMLElement {
       }
       if (rollbackMode === null) return false;
       const keepCurrentSource = rollbackMode === "keep-current-source";
+      let skipMissingGroups = false;
+      const missingComponentsPreview = await this._hass.callWS({
+        type: "smart_device_manager/yaml_migration_rollback_missing_components_preview",
+        transaction_id: transactionId,
+      });
+      if (missingComponentsPreview?.success !== true) {
+        throw new Error("rollback_missing_components_preview_not_verified");
+      }
+      const missingComponents = Array.isArray(missingComponentsPreview.missing_components)
+        ? missingComponentsPreview.missing_components : [];
+      if (missingComponents.length) {
+        skipMissingGroups = await this._askMissingRollbackComponentsChoice(missingComponents);
+        if (skipMissingGroups === null) return false;
+      }
       const files = (transaction.scope || []).map((path) => `• ${path}`);
       const mappings = (transaction.mappings || []).map(
         (item) => `• ${item.sdm_entity_id} → ${item.original_entity_id}`
@@ -4179,7 +4700,7 @@ class SdmPanel extends HTMLElement {
         }
       }
       const recordedKeepRecoveryFiles = transaction.metadata?.keep_recovery_files;
-      const keepRecoveryFiles = preserveArtifacts
+      const keepRecoveryFiles = preserveArtifacts || skipMissingGroups
         ? true
         : typeof recordedKeepRecoveryFiles === "boolean"
           ? recordedKeepRecoveryFiles
@@ -4221,7 +4742,11 @@ class SdmPanel extends HTMLElement {
         this.t("mig_rollback_preview_sensitive"),
         "",
         keepRecoveryFiles
-          ? (this._lang === "nl" ? "Keuze: herstelbestanden 7 dagen bewaren." : "Choice: keep recovery files for 7 days.")
+          ? (skipMissingGroups
+            ? (this._lang === "nl"
+              ? "Herstelbestanden blijven bewaard omdat onderdelen worden overgeslagen."
+              : "Recovery files will be retained because components are being skipped.")
+            : (this._lang === "nl" ? "Keuze: herstelbestanden 7 dagen bewaren." : "Choice: keep recovery files for 7 days."))
           : (this._lang === "nl" ? "Keuze: herstelbestanden verwijderen na volledig geslaagde rollback." : "Choice: delete recovery files after a fully successful rollback."),
         "",
         revertAdded ? this.t("mig_rollback_choice_revert") : this.t("mig_rollback_choice_keep"),
@@ -4243,6 +4768,7 @@ class SdmPanel extends HTMLElement {
         restore_preexisting_sdm_references: restorePreexisting,
         keep_recovery_files: keepRecoveryFiles,
         keep_current_source: keepCurrentSource,
+        skip_missing_groups: skipMissingGroups,
       });
       if (
         result?.success !== true
@@ -4408,7 +4934,11 @@ The recovery record, all associated backups and logbook entries will be permanen
         : (item.status === "rollback_pending" || retryingPartial)
           ? this.t("mig_rollback_retry")
           : this.t("mig_rollback");
-      const scope = (item.scope || []).map((path) => esc(path)).join(", ");
+      const scope = (item.scope || []).map((path) =>
+        String(path).startsWith("@sdm-logical-device:")
+          ? (nl ? "SDM-apparaatidentiteit (geen configuratiebestand)" : "SDM device identity (no configuration file)")
+          : esc(path)
+      ).join(", ");
       const date = item.created_at ? new Date(item.created_at).toLocaleString() : "";
       const rollbackVerification = item.rollback_verification || {};
       const rollbackFileResults = Array.isArray(rollbackVerification.file_results)
@@ -4421,10 +4951,12 @@ The recovery record, all associated backups and logbook entries will be permanen
         file: nl ? "Configuratiebestand" : "Configuration file",
         group: nl ? "UI-groep" : "UI group",
         dashboard_runtime: nl ? "Dashboard in Home Assistant" : "Dashboard runtime",
+        logical_device_snapshot: nl ? "SDM-apparaatidentiteit" : "SDM device identity",
         automation_runtime: nl ? "Automatiseringen herladen" : "Automation reload",
       };
       const rollbackComponentStatusLabels = {
         restored: nl ? "Hersteld en gecontroleerd" : "Restored and verified",
+        unchanged: nl ? "Geen configuratiewijzigingen te herstellen" : "No configuration changes to restore",
         failed: nl ? "Mislukt — actie vereist" : "Failed — action required",
         skipped: nl ? "Bewust overgeslagen" : "Intentionally skipped",
         not_run: nl ? "Nog niet uitgevoerd" : "Not run yet",
@@ -4445,6 +4977,9 @@ The recovery record, all associated backups and logbook entries will be permanen
         group_backup_invalid: nl
           ? "De groepsback-up kan niet veilig worden gelezen."
           : "The group backup cannot be read safely.",
+        dashboard_storage_file_missing_manual_backup_required: nl
+          ? "Het dashboardopslagbestand ontbreekt. SDM zet dit niet terug; herstel het indien nodig vanuit een Home Assistant-back-up."
+          : "The dashboard storage file is missing. SDM will not recreate it; restore it from a Home Assistant backup if needed.",
         dashboard_runtime_restore_unavailable: nl
           ? "Het dashboard is niet actief of niet beschikbaar in Home Assistant."
           : "The dashboard is not active or available in Home Assistant.",
@@ -4717,10 +5252,7 @@ The recovery record, all associated backups and logbook entries will be permanen
     const transactions = this._data.migration_recovery || [];
     const nl = this._lang === "nl";
     const counts = {
-      pending: transactions.filter((item) =>
-        ["backed_up", "applying", "verified", "rollback_pending"].includes(item.status)
-        || (item.status === "rolled_back" && !this._isTerminalRollback(item))
-      ).length,
+      pending: transactions.filter((item) => this._needsRecoveryAction(item)).length,
       completed: transactions.filter((item) => this._isTerminalRollback(item)).length,
       failed: transactions.filter((item) => item.status === "failed").length,
     };
