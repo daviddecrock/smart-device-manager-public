@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
+import re
 import time
 
 from types import MappingProxyType
@@ -14,12 +16,15 @@ import voluptuous as vol
 from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntryState, ConfigSubentry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from .adapters.home_assistant.capabilities import build_device_capability_snapshot
 from .websocket_errors import async_send_translated_error
 
 from .const import (
+    CONF_EVENT_MAP,
+    CONF_EVENT_TYPES,
     CONF_LOGICAL_DEVICE_ORIGIN_ID,
     CONF_LOGICAL_DEVICE_ORIGIN_SOURCE_ID,
     CONF_LOGICAL_DEVICE_PARENT_ID,
@@ -46,9 +51,11 @@ from .core.migration_execution import (
     _preexisting_sdm_reference_manifest,
     async_rollback_yaml_migration,
     async_preview_preexisting_rollback_choice,
+    async_preview_missing_rollback_groups,
     async_preview_current_source_rollback,
 )
 from .overview import async_build_overview
+from .core.events import parse_event_map
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -478,11 +485,43 @@ def _device_id_migration_items(
                     # An automation may already target the SDM device itself.
                     # It is not a physical source reference and must not be
                     # silently dropped or treated as a migration candidate.
-                    target_matches = [
-                        match for match in reference.get("sdm_target_matches", [])
-                        if isinstance(match, dict)
-                        and match.get("logical_device_id") in capability_ids
-                    ]
+                    # Resolve the selected SDM entities directly from HA's
+                    # entity registry. The overview annotation is presentation
+                    # metadata and may be absent in a fresh migration scan; it
+                    # must never decide whether an existing SDM target is kept
+                    # in the rollback manifest.
+                    target_matches = []
+                    for target_logical_id in sorted(capability_ids):
+                        target_logical = logical_by_id.get(target_logical_id)
+                        target_entity_id = (
+                            target_logical.get("entity_id")
+                            if isinstance(target_logical, dict) else None
+                        )
+                        target_entry = (
+                            registry.async_get(target_entity_id)
+                            if isinstance(target_entity_id, str) else None
+                        )
+                        if (
+                            target_entry is None
+                            or target_entry.platform != DOMAIN
+                            or target_entry.device_id != reference.get("device_id")
+                        ):
+                            continue
+                        target_matches.append({
+                            "logical_device_id": target_logical_id,
+                            "logical_name": target_logical.get("name"),
+                            "logical_entity_id": target_entity_id,
+                            "target_device_id": target_entry.device_id,
+                        })
+                    if not target_matches:
+                        # Backward-compatible fallback for older overview
+                        # snapshots whose registry entities are not available
+                        # in the current test/inventory context.
+                        target_matches = [
+                            match for match in reference.get("sdm_target_matches", [])
+                            if isinstance(match, dict)
+                            and match.get("logical_device_id") in capability_ids
+                        ]
                     if target_matches:
                         # The optional rollback must know which physical HA
                         # device the already-SDM target replaced. A logical
@@ -718,6 +757,233 @@ def _device_id_migration_items(
     return items, remaining, pending, preexisting_sdm_references
 
 
+
+
+def _button_trigger_migration_items(
+    hass: HomeAssistant,
+    references: list[dict[str, Any]],
+    logical_devices: list[dict[str, Any]],
+    capability_ids: set[str],
+    physical_device_id: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Plan complete MQTT button-trigger rewrites to stable SDM device triggers."""
+    entries = [
+        item for item in hass.config_entries.async_entries(DOMAIN)
+        if item.state is ConfigEntryState.LOADED
+    ]
+    if len(entries) != 1:
+        return [], [
+            {**reference, "migration_reason": "sdm_config_entry_unavailable"}
+            for reference in references
+        ], len(references)
+
+    entry = entries[0]
+    entity_registry = er.async_get(hass)
+    button_sources: dict[str, list[dict[str, Any]]] = {}
+    for logical in logical_devices:
+        logical_id = logical.get("id")
+        if logical_id not in capability_ids:
+            continue
+        subentry = entry.subentries.get(logical_id)
+        if (
+            subentry is None
+            or subentry.data.get(CONF_LOGICAL_TYPE) != "button"
+        ):
+            continue
+        source = next(
+            (
+                item for item in logical.get("sources", [])
+                if isinstance(item, dict)
+                and item.get("kind") == "zigbee"
+                and item.get("role") == "primary"
+                and isinstance(item.get("device_id"), str)
+                and item.get("device_id")
+            ),
+            None,
+        )
+        if source is None:
+            continue
+        source_device_id = source["device_id"]
+        if physical_device_id is not None and source_device_id != physical_device_id:
+            continue
+        logical_entity_id = logical.get("entity_id")
+        logical_entity = (
+            entity_registry.async_get(logical_entity_id)
+            if isinstance(logical_entity_id, str)
+            else None
+        )
+        if (
+            logical_entity is None
+            or logical_entity.platform != DOMAIN
+            or logical_entity.domain != "event"
+            or not logical_entity.device_id
+        ):
+            continue
+        raw_event_types = subentry.data.get(CONF_EVENT_TYPES, [])
+        event_types = (
+            set(value for value in raw_event_types if isinstance(value, str) and value)
+            if isinstance(raw_event_types, (list, tuple))
+            else set()
+        )
+        event_map, valid_map = parse_event_map(subentry.data.get(CONF_EVENT_MAP))
+        button_sources.setdefault(source_device_id, []).append({
+            "logical_id": logical_id,
+            "logical_name": str(logical.get("parent_name") or logical.get("name") or subentry.title),
+            "source_name": source.get("name") or source.get("id"),
+            "target_device_id": logical_entity.device_id,
+            "target_entity_id": logical_entity.entity_id,
+            "event_types": event_types,
+            "event_map": event_map,
+            "event_map_valid": valid_map,
+        })
+
+    items: list[dict[str, Any]] = []
+    remaining: list[dict[str, Any]] = []
+    pending = 0
+    safe_scalar = re.compile(r"^[A-Za-z0-9_.-]+$")
+    device_registry = dr.async_get(hass)
+    for reference in references:
+        source_device_id = reference.get("device_id")
+        if not isinstance(source_device_id, str):
+            continue
+        matches = button_sources.get(source_device_id, [])
+        if not matches:
+            continue
+        reason: str | None = None
+        if len(matches) != 1:
+            reason = "button_trigger_target_ambiguous"
+        elif reference.get("complete") is not True:
+            reason = "button_trigger_fields_incomplete"
+        else:
+            fields = reference.get("fields")
+            if not isinstance(fields, dict):
+                reason = "button_trigger_fields_incomplete"
+            elif (
+                fields.get("domain", {}).get("value") != "mqtt"
+                or fields.get("type", {}).get("value") != "action"
+            ):
+                reason = "button_trigger_platform_unsupported"
+            else:
+                button = matches[0]
+                action_name = fields.get("subtype", {}).get("value")
+                event_type = button["event_map"].get(action_name, action_name)
+                if not button["event_map_valid"]:
+                    reason = "button_event_mapping_invalid"
+                elif not isinstance(event_type, str) or event_type not in button["event_types"]:
+                    reason = "button_trigger_action_not_supported"
+                elif not isinstance(button.get("target_device_id"), str) or not button["target_device_id"]:
+                    reason = "sdm_device_registry_unavailable"
+
+        if reason is not None:
+            remaining.append({**reference, "migration_reason": reason})
+            pending += 1
+            continue
+
+        button = matches[0]
+        target_device = device_registry.async_get(button["target_device_id"])
+        if (
+            target_device is None
+            or source_device_id == button["target_device_id"]
+            or not any(
+                isinstance(identifier, tuple)
+                and len(identifier) == 2
+                and identifier[0] == DOMAIN
+                for identifier in target_device.identifiers
+            )
+        ):
+            remaining.append({
+                **reference,
+                "migration_reason": "sdm_device_registry_unavailable"
+                if target_device is None
+                else "button_trigger_target_identity_invalid",
+            })
+            pending += 1
+            continue
+
+        fields = reference["fields"]
+        replacements = {
+            "device_id": button["target_device_id"],
+            "domain": DOMAIN,
+            "type": "event",
+            "subtype": event_type,
+        }
+        trigger_group_identity = "\\0".join(str(value or "") for value in (
+            reference.get("path"), reference.get("line"), source_device_id,
+            button["logical_id"], event_type,
+        ))
+        trigger_group_id = hashlib.sha256(
+            trigger_group_identity.encode("utf-8")
+        ).hexdigest()[:24]
+        field_items: list[dict[str, Any]] = []
+        for field_name, target_value in replacements.items():
+            span = fields.get(field_name)
+            if not isinstance(span, dict):
+                reason = "button_trigger_fields_incomplete"
+                break
+            source_value = span.get("value")
+            start = span.get("start_index")
+            end = span.get("end_index")
+            style = span.get("style")
+            if (
+                not isinstance(source_value, str)
+                or not source_value
+                or not isinstance(start, int)
+                or not isinstance(end, int)
+                or start < 0
+                or end <= start
+                or span.get("tag") != "tag:yaml.org,2002:str"
+                or style not in (None, "", "'", '"')
+                or not safe_scalar.fullmatch(target_value)
+            ):
+                reason = "button_trigger_field_not_safely_replaceable"
+                break
+            if style == "'":
+                replacement = f"'{target_value}'"
+            elif style == '"':
+                replacement = f'"{target_value}"'
+            else:
+                replacement = target_value
+            field_path = f"{reference['field'].rsplit('.', 1)[0]}.{field_name}"
+            identity = "\\0".join(str(value or "") for value in (
+                reference.get("path"), span.get("line"), field_path,
+                source_value, target_value, start, end,
+            ))
+            field_items.append({
+                "item_id": hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24],
+                "trigger_group_id": trigger_group_id,
+                "path": reference["path"],
+                "line": span.get("line", reference.get("line")),
+                "field": field_path,
+                "entity_id": source_value,
+                "target_entity_id": target_value,
+                "replacement": replacement,
+                "start_index": start,
+                "end_index": end,
+                "style": style,
+                "tag": span.get("tag"),
+                "reference_type": (
+                    "device_id" if field_name == "device_id"
+                    else "device_trigger_field"
+                ),
+                "kind": "device_trigger_reference",
+                "logical_device": button["logical_name"],
+                "source_device_name": button["source_name"],
+                "target_device_name": button["logical_name"],
+                "source_entity_name": source_value,
+                "target_entity_name": button["target_entity_id"],
+                "button_event_type": event_type,
+                "status": "ready",
+                "reason": None,
+            })
+        if reason is not None:
+            remaining.append({**reference, "migration_reason": reason})
+            pending += 1
+            continue
+        items.extend(field_items)
+
+    return items, remaining, pending
+
+
 def _scan_preexisting_sdm_references(
     config_dir: str,
     references_by_path: dict[str, list[dict[str, Any]]],
@@ -834,6 +1100,61 @@ async def _async_device_migration_plan(
         "yaml_entity_references", {}
     )
     legacy_references = yaml_references.get("device_references", [])
+    device_trigger_references = yaml_references.get("device_trigger_references", [])
+    loaded_entries = [
+        item for item in hass.config_entries.async_entries(DOMAIN)
+        if item.state is ConfigEntryState.LOADED
+    ]
+    button_source_device_ids: set[str] = set()
+    if len(loaded_entries) == 1:
+        loaded_entry = loaded_entries[0]
+        for logical in logical_devices:
+            logical_id = logical.get("id")
+            subentry = loaded_entry.subentries.get(logical_id)
+            if (
+                logical_id not in capability_ids
+                or subentry is None
+                or subentry.data.get(CONF_LOGICAL_TYPE) != "button"
+            ):
+                continue
+            for source in logical.get("sources", []):
+                if not isinstance(source, dict):
+                    continue
+                source_device_id = source.get("device_id")
+                if (
+                    source.get("kind") == "zigbee"
+                    and source.get("role") == "primary"
+                    and isinstance(source_device_id, str)
+                    and source_device_id
+                    and (
+                        physical_device_id is None
+                        or source_device_id == physical_device_id
+                    )
+                ):
+                    button_source_device_ids.add(source_device_id)
+    selected_button_trigger_references = [
+        item for item in device_trigger_references
+        if isinstance(item, dict)
+        and item.get("device_id") in button_source_device_ids
+    ]
+    trigger_reference_keys = {
+        (item.get("path"), item.get("field"))
+        for item in selected_button_trigger_references
+    }
+    button_source_references = [
+        item for item in legacy_references
+        if isinstance(item, dict)
+        and item.get("device_id") in button_source_device_ids
+    ]
+    button_action_references = [
+        item for item in button_source_references
+        if (item.get("path"), item.get("field")) not in trigger_reference_keys
+    ]
+    action_device_references = [
+        item for item in legacy_references
+        if not isinstance(item, dict)
+        or item.get("device_id") not in button_source_device_ids
+    ]
     entity_registry_references = yaml_references.get(
         "entity_registry_references", []
     )
@@ -844,12 +1165,42 @@ async def _async_device_migration_plan(
         preexisting_sdm_device_references,
     ) = _device_id_migration_items(
         hass,
-        legacy_references,
+        action_device_references,
         logical_devices,
         capability_ids,
         physical_device_id,
         entity_registry_references=entity_registry_references,
     )
+    button_trigger_items, button_trigger_remaining, button_trigger_pending = (
+        _button_trigger_migration_items(
+            hass,
+            selected_button_trigger_references,
+            logical_devices,
+            capability_ids,
+            physical_device_id,
+        )
+    )
+    device_reference_items.extend(button_trigger_items)
+    remaining_legacy_references.extend(button_trigger_remaining)
+    pending_legacy_references += button_trigger_pending
+    blocked_button_action_references = [
+        {
+            **item,
+            "migration_reason": "button_device_action_migration_not_supported",
+        }
+        for item in button_action_references
+    ]
+    remaining_legacy_references.extend(blocked_button_action_references)
+    pending_legacy_references += len(blocked_button_action_references)
+    plan["button_action_migration_pending"] = len(
+        blocked_button_action_references
+    )
+    plan["button_trigger_migration_ready"] = len({
+        item.get("trigger_group_id")
+        for item in button_trigger_items
+        if isinstance(item.get("trigger_group_id"), str)
+    })
+    plan["button_trigger_migration_pending"] = button_trigger_pending
     plan["legacy_device_references"] = remaining_legacy_references
     plan["legacy_device_references_pending"] = pending_legacy_references
     plan["preexisting_sdm_device_references"] = preexisting_sdm_device_references
@@ -870,7 +1221,22 @@ async def _async_device_migration_plan(
         plan["total"] = int(plan.get("total", len(yaml_items))) + len(device_reference_items)
         plan["ready"] = int(plan.get("ready", 0)) + len(device_reference_items)
     plan["logical_device_capabilities"] = [
-        {"id": item.get("id"), "name": item.get("name"), "entity_id": item.get("entity_id")}
+        {
+            "id": item.get("id"),
+            "name": item.get("name"),
+            "entity_id": item.get("entity_id"),
+            "sources": [
+                {
+                    "id": source.get("id"),
+                    "kind": source.get("kind"),
+                    "role": source.get("role"),
+                    "device_id": source.get("device_id"),
+                    "ignored": source.get("ignored") is True,
+                }
+                for source in item.get("sources", [])
+                if isinstance(source, dict)
+            ],
+        }
         for item in parent_devices
     ]
     try:
@@ -978,6 +1344,12 @@ async def _async_device_migration_plan(
     plan["dashboard_scan_status"] = dashboard.get("scan_status", "unavailable")
     plan["dashboard_scan_issues"] = dashboard.get("scan_issues", [])
     plan["dashboard_references"] = dashboard.get("items", [])
+    plan["dashboard_preexisting_sdm_references"] = dashboard.get(
+        "preexisting_sdm_references", []
+    )
+    plan["dashboard_preexisting_sdm_reference_count"] = len(
+        plan["dashboard_preexisting_sdm_references"]
+    )
     plan["dashboard_ready"] = dashboard.get("ready", 0)
     plan["dashboard_total"] = dashboard.get("total", len(dashboard.get("items", [])))
     plan["dashboard_selected_reference_ids"] = dashboard.get("selected_reference_ids", [])
@@ -1138,126 +1510,163 @@ async def ws_yaml_migration_apply_device(
             # Hold the same lock used by ignore/restore from the fresh scan
             # through the final file writes. A device cannot become ignored
             # between preflight and migration execution.
-            async with storage.migration_lock:
-                overview_started = time.perf_counter()
-                overview = await async_build_overview(
-                    hass, entry, refresh_dashboard_yaml=True
-                )
-                overview_ms = round((time.perf_counter() - overview_started) * 1000, 1)
-                logical_id = msg.get("logical_id")
-                physical_device_id = msg.get("physical_device_id")
-                if bool(logical_id) == bool(physical_device_id):
-                    raise ValueError("migration_device_selector_invalid")
-                partial_migration = msg.get("partial_migration") is True
-                partial_origin_parent_id = None
-                partial_origin_source_id = None
-                if partial_migration:
-                    subentry = entry.subentries.get(logical_id)
-                    if (
-                        not msg.get("capability_only")
-                        or subentry is None
-                        or subentry.data.get(CONF_PARTIAL_MIGRATION_DEVICE) is not True
-                    ):
-                        raise MigrationFileError("partial_migration_device_required")
-                    partial_origin_parent_id = subentry.data.get(CONF_LOGICAL_DEVICE_ORIGIN_ID)
-                    partial_origin_source_id = subentry.data.get(CONF_LOGICAL_DEVICE_ORIGIN_SOURCE_ID)
-                plan_started = time.perf_counter()
-                plan, dashboard_changes = await _async_device_migration_plan(
-                    hass,
-                    overview,
-                    logical_id,
-                    [],
-                    dashboard_inventory_is_fresh=True,
-                    **(
-                        {"physical_device_id": physical_device_id}
-                        if physical_device_id is not None else {}
-                    ),
-                    **({"capability_only": True} if msg.get("capability_only") is True else {}),
-                    **(
-                        {
-                            "partial_migration": True,
-                            "partial_origin_parent_id": partial_origin_parent_id,
-                            "partial_origin_source_id": partial_origin_source_id,
-                            "partial_source_entity_id": subentry.data.get(CONF_SOURCE_PRIMARY),
-                        }
-                        if partial_migration else {}
-                    ),
-                )
-                plan_ms = round((time.perf_counter() - plan_started) * 1000, 1)
-                selection_started = time.perf_counter()
-                try:
-                    plan = select_yaml_migration_references(
-                        plan,
-                        None,
-                        allow_incomplete_scan=partial_migration,
+            lock_started = time.perf_counter()
+            lock_acquired = False
+            _LOGGER.info("SDM migration step started: migration_lock_wait")
+            try:
+                async with storage.migration_lock:
+                    lock_acquired = True
+                    _LOGGER.info(
+                        "SDM migration step completed: migration_lock_wait duration_ms=%.1f",
+                        (time.perf_counter() - lock_started) * 1000,
                     )
-                except ValueError as err:
-                    raise MigrationFileError(str(err)) from err
-                selection_ms = round(
-                    (time.perf_counter() - selection_started) * 1000, 1
-                )
-                # Every safe reference in the selected migration scope is
-                # included. No per-reference selection or partial write is allowed.
-                if partial_migration:
-                    if (
-                        plan.get("status") != "ready_for_review"
-                        or plan.get("ready", 0) < 1
-                        or plan.get("partial_migration") is not True
-                        or not (
-                            plan.get("yaml_selected_reference_ids")
-                            or plan.get("dashboard_selected_reference_ids")
-                            or plan.get("group_selected_reference_ids")
+                    overview_started = time.perf_counter()
+                    overview = await async_build_overview(
+                        hass, entry, refresh_dashboard_yaml=True
+                    )
+                    overview_ms = round((time.perf_counter() - overview_started) * 1000, 1)
+                    logical_id = msg.get("logical_id")
+                    physical_device_id = msg.get("physical_device_id")
+                    if bool(logical_id) == bool(physical_device_id):
+                        raise ValueError("migration_device_selector_invalid")
+                    partial_migration = msg.get("partial_migration") is True
+                    partial_origin_parent_id = None
+                    partial_origin_source_id = None
+                    if partial_migration:
+                        subentry = entry.subentries.get(logical_id)
+                        if (
+                            not msg.get("capability_only")
+                            or subentry is None
+                            or subentry.data.get(CONF_PARTIAL_MIGRATION_DEVICE) is not True
+                        ):
+                            raise MigrationFileError("partial_migration_device_required")
+                        partial_origin_parent_id = subentry.data.get(CONF_LOGICAL_DEVICE_ORIGIN_ID)
+                        partial_origin_source_id = subentry.data.get(CONF_LOGICAL_DEVICE_ORIGIN_SOURCE_ID)
+                    plan_started = time.perf_counter()
+                    plan, dashboard_changes = await _async_device_migration_plan(
+                        hass,
+                        overview,
+                        logical_id,
+                        [],
+                        dashboard_inventory_is_fresh=True,
+                        **(
+                            {"physical_device_id": physical_device_id}
+                            if physical_device_id is not None else {}
+                        ),
+                        **({"capability_only": True} if msg.get("capability_only") is True else {}),
+                        **(
+                            {
+                                "partial_migration": True,
+                                "partial_origin_parent_id": partial_origin_parent_id,
+                                "partial_origin_source_id": partial_origin_source_id,
+                                "partial_source_entity_id": subentry.data.get(CONF_SOURCE_PRIMARY),
+                            }
+                            if partial_migration else {}
+                        ),
+                    )
+                    plan_ms = round((time.perf_counter() - plan_started) * 1000, 1)
+                    selection_started = time.perf_counter()
+                    try:
+                        plan = select_yaml_migration_references(
+                            plan,
+                            None,
+                            allow_incomplete_scan=partial_migration,
                         )
+                    except ValueError as err:
+                        raise MigrationFileError(str(err)) from err
+                    selection_ms = round(
+                        (time.perf_counter() - selection_started) * 1000, 1
+                    )
+                    # Every safe reference in the selected migration scope is
+                    # included. No per-reference selection or partial write is allowed.
+                    if partial_migration:
+                        if (
+                            plan.get("status") != "ready_for_review"
+                            or plan.get("ready", 0) < 1
+                            or plan.get("partial_migration") is not True
+                            or not (
+                                plan.get("yaml_selected_reference_ids")
+                                or plan.get("dashboard_selected_reference_ids")
+                                or plan.get("group_selected_reference_ids")
+                            )
+                            or plan.get("invalid_skip_dynamic_reference_ids")
+                            or (
+                                plan.get("preexisting_sdm_reference_scan_complete")
+                                is not True
+                            )
+                        ):
+                            raise MigrationFileError("migration_partial_plan_not_safe")
+                    elif (
+                        plan.get("status") not in {"ready_for_review", "nothing_to_migrate"}
+                        or (
+                            plan.get("status") == "nothing_to_migrate"
+                            and (
+                                plan.get("ready") != 0
+                                or plan.get("total") != 0
+                            )
+                        )
+                        or plan.get("blocked") != 0
+                        or (
+                            plan.get("ready", 0) == 0
+                            and plan.get("total") != 0
+                        )
+                        or plan.get("scan_complete") is not True
+                        or plan.get("unresolved_dynamic_references") != 0
                         or plan.get("invalid_skip_dynamic_reference_ids")
+                        or plan.get("scan_errors") != 0
+                        or plan.get("legacy_device_references_pending", 0) != 0
+                        or plan.get("dashboard_scan_status") != "complete"
+                        or plan.get("group_scan_complete") is not True
                         or (
                             plan.get("preexisting_sdm_reference_scan_complete")
                             is not True
                         )
                     ):
-                        raise MigrationFileError("migration_partial_plan_not_safe")
-                elif (
-                    plan.get("status") != "ready_for_review"
-                    or plan.get("ready", 0) < 1
-                    or plan.get("blocked") != 0
-                    or plan.get("scan_complete") is not True
-                    or plan.get("unresolved_dynamic_references") != 0
-                    or plan.get("invalid_skip_dynamic_reference_ids")
-                    or plan.get("scan_errors") != 0
-                    or plan.get("legacy_device_references_pending", 0) != 0
-                    or plan.get("dashboard_scan_status") != "complete"
-                    or plan.get("group_scan_complete") is not True
-                    or (
-                        plan.get("preexisting_sdm_reference_scan_complete")
-                        is not True
-                    )
-                ):
-                    raise MigrationFileError("migration_plan_not_fully_safe")
-                execution_started = time.perf_counter()
-                transaction = await _async_apply_yaml_migration_locked(
-                    hass,
-                    storage,
-                    plan,
-                    include_dashboards=bool(dashboard_changes),
-                    dashboard_changes=dashboard_changes,
-                    group_changes=[
+                        raise MigrationFileError("migration_plan_not_fully_safe")
+                    ready_group_changes = [
                         item for item in plan.get("group_migration", {}).get("items", [])
                         if item.get("status") == "ready"
-                    ],
-                )
-                execution_ms = round((time.perf_counter() - execution_started) * 1000, 1)
-                _LOGGER.info(
-                    "SDM device migration phase timings: %s",
-                    {
-                        "overview_and_fresh_inventory_ms": overview_ms,
-                        "migration_plan_ms": plan_ms,
-                        "reference_selection_ms": selection_ms,
-                        "transaction_execution_ms": execution_ms,
-                        "total_ms": round(
-                            overview_ms + plan_ms + selection_ms + execution_ms, 1
-                        ),
-                        "dashboard_inventory_reused": True,
-                    },
-                )
+                    ]
+                    no_op_migration = (
+                        not partial_migration
+                        and plan.get("ready") == 0
+                        and plan.get("total") == 0
+                        and not dashboard_changes
+                        and not ready_group_changes
+                    )
+                    execution_started = time.perf_counter()
+                    # A zero-reference migration still creates a durable
+                    # recovery transaction containing logical identity and
+                    # physical-source lineage; it simply writes no HA files.
+                    transaction = await _async_apply_yaml_migration_locked(
+                        hass,
+                        storage,
+                        plan,
+                        include_dashboards=bool(dashboard_changes),
+                        dashboard_changes=dashboard_changes,
+                        group_changes=ready_group_changes,
+                    )
+                    execution_ms = round((time.perf_counter() - execution_started) * 1000, 1)
+                    _LOGGER.info(
+                        "SDM device migration phase timings: %s",
+                        {
+                            "overview_and_fresh_inventory_ms": overview_ms,
+                            "migration_plan_ms": plan_ms,
+                            "reference_selection_ms": selection_ms,
+                            "transaction_execution_ms": execution_ms,
+                            "total_ms": round(
+                                overview_ms + plan_ms + selection_ms + execution_ms, 1
+                            ),
+                            "dashboard_inventory_reused": True,
+                        },
+                    )
+            except asyncio.CancelledError:
+                if not lock_acquired:
+                    _LOGGER.info(
+                        "SDM migration step cancelled: migration_lock_wait duration_ms=%.1f",
+                        (time.perf_counter() - lock_started) * 1000,
+                    )
+                raise
         except MigrationFileError as err:
             await async_send_translated_error(hass, connection, msg["id"], "migration_not_safe", str(err))
             return
@@ -1273,6 +1682,7 @@ async def ws_yaml_migration_apply_device(
                 "status": transaction["status"],
                 "logical_device_id": plan.get("logical_device_id", logical_id),
                 "physical_device_id": plan.get("physical_device_id"),
+                "no_op": no_op_migration,
                 "capability_ids": [
                     item.get("id") for item in plan.get("logical_device_capabilities", [])
                 ],
@@ -1282,6 +1692,44 @@ async def ws_yaml_migration_apply_device(
         return
 
     await async_send_translated_error(hass, connection, msg["id"], "not_loaded", "Smart Device Manager is niet geladen")
+
+
+@websocket_api.websocket_command(
+    {
+        "type": f"{DOMAIN}/yaml_migration_rollback_missing_components_preview",
+        vol.Required("transaction_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_yaml_migration_rollback_missing_components_preview(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Preview rollback components that no longer exist in Home Assistant."""
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if entry.state is not ConfigEntryState.LOADED:
+            continue
+        try:
+            result = await async_preview_missing_rollback_groups(
+                hass, entry.runtime_data.storage, msg["transaction_id"]
+            )
+        except MigrationFileError as err:
+            await async_send_translated_error(
+                hass, connection, msg["id"], "migration_rollback_blocked", str(err)
+            )
+            return
+        except (OSError, ValueError) as err:
+            await async_send_translated_error(
+                hass, connection, msg["id"], "migration_rollback_failed", str(err)
+            )
+            return
+        connection.send_result(msg["id"], result)
+        return
+    await async_send_translated_error(
+        hass, connection, msg["id"], "not_loaded", "Smart Device Manager is niet geladen"
+    )
 
 
 @websocket_api.websocket_command(
@@ -1380,6 +1828,7 @@ async def ws_yaml_migration_rollback_current_source_preview(
         vol.Optional("restore_preexisting_sdm_references", default=False): bool,
         vol.Optional("keep_recovery_files", default=True): bool,
         vol.Optional("keep_current_source", default=False): bool,
+        vol.Optional("skip_missing_groups", default=False): bool,
     }
 )
 @websocket_api.require_admin
@@ -1403,6 +1852,7 @@ async def ws_yaml_migration_rollback(
                 restore_preexisting_sdm_references=msg.get("restore_preexisting_sdm_references", False),
                 keep_recovery_files=msg.get("keep_recovery_files", True),
                 keep_current_source=msg.get("keep_current_source", False),
+                skip_missing_groups=msg.get("skip_missing_groups", False),
                 current_source_provider=(
                     current_source_provider
                     if msg.get("keep_current_source", False)
