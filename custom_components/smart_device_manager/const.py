@@ -55,6 +55,9 @@ CONF_LOGICAL_DEVICE_ORIGIN_ID = "logical_device_origin_id"
 CONF_LOGICAL_DEVICE_ORIGIN_SOURCE_ID = "logical_device_origin_source_id"
 CONF_PARTIAL_MIGRATION_DEVICE = "partial_migration_device"
 CONF_SOURCE_PRIMARY = "source_primary"
+CONF_HIDE_SOURCE_ENTITY = "hide_source_entity"
+# Entity ID that SDM itself hid in the Home Assistant entity registry.
+CONF_SOURCE_ENTITY_HIDDEN_ID = "source_entity_hidden_by_sdm"
 CONF_CREATE_ENERGY_HISTORY = "create_energy_history"
 CONF_ENERGY_HISTORY_SOURCES = "energy_history_sources"
 # Preserved capability: do not route commands to the previous physical source.
