@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import logging
+import time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -239,7 +240,7 @@ class SDMStorage(RecoveryStorageMixin):
             await self.async_save()
 
     async def _async_save_and_verify(
-        self, data: dict[str, Any] | None = None
+        self, data: dict[str, Any] | None = None, *, operation: str = "storage_save"
     ) -> None:
         """Commit a complete Store snapshot once persistence has started.
 
@@ -248,12 +249,12 @@ class SDMStorage(RecoveryStorageMixin):
         returning with memory and disk representing different snapshots.
         """
         await async_wait_for_completion(
-            self._async_save_and_verify_impl(data),
+            self._async_save_and_verify_impl(data, operation=operation),
             propagate_cancellation=False,
         )
 
     async def _async_save_and_verify_impl(
-        self, data: dict[str, Any] | None = None
+        self, data: dict[str, Any] | None = None, *, operation: str = "storage_save"
     ) -> None:
         """Save SDM data and independently verify the on-disk Store envelope.
 
@@ -261,6 +262,44 @@ class SDMStorage(RecoveryStorageMixin):
         instead of propagating them. A completed async_save() is therefore not
         proof that a recovery record reached disk.
         """
+        save_started = time.perf_counter()
+        _LOGGER.info("SDM storage save started: %s", operation)
+
+        def _timed_executor_call(step: str, callback: Any, *args: Any) -> Any:
+            worker_started = time.perf_counter()
+            _LOGGER.info(
+                "SDM storage executor worker started: operation=%s step=%s",
+                operation, step,
+            )
+            try:
+                result = callback(*args)
+            except BaseException:
+                _LOGGER.exception(
+                    "SDM storage executor worker failed: operation=%s step=%s",
+                    operation, step,
+                )
+                raise
+            _LOGGER.info(
+                "SDM storage executor worker completed: operation=%s step=%s duration_ms=%.1f",
+                operation, step, (time.perf_counter() - worker_started) * 1000,
+            )
+            return result
+
+        async def _async_executor_step(step: str, callback: Any, *args: Any) -> Any:
+            queued_at = time.perf_counter()
+            _LOGGER.info(
+                "SDM storage executor queued: operation=%s step=%s",
+                operation, step,
+            )
+            result = await async_add_executor_job_and_wait(
+                self._hass, _timed_executor_call, step, callback, *args
+            )
+            _LOGGER.info(
+                "SDM storage executor returned: operation=%s step=%s wait_ms=%.1f",
+                operation, step, (time.perf_counter() - queued_at) * 1000,
+            )
+            return result
+
         expected_data = copy.deepcopy(self.data if data is None else data)
         expected_envelope = {
             "version": self._store.version,
@@ -286,16 +325,15 @@ class SDMStorage(RecoveryStorageMixin):
         writer = getattr(io, "_write", None)
         if callable(prepare_data) and callable(writer):
             mode, serialized = prepare_data(copy.deepcopy(expected_envelope))
-            await async_add_executor_job_and_wait(self._hass, writer, mode, serialized)
+            await _async_executor_step("store_file_write", writer, mode, serialized)
         else:
             # Home Assistant Core 2026.9.x uses _write_data; 2026.11.x uses
             # _prepare_data plus the _FileStoreIO writer.
             writer = getattr(self._store, "_write_data", None)
             if not callable(writer):
                 raise OSError("sdm_storage_writer_unavailable")
-            await async_add_executor_job_and_wait(
-                self._hass,
-                writer, copy.deepcopy(expected_envelope)
+            await _async_executor_step(
+                "store_file_write", writer, copy.deepcopy(expected_envelope)
             )
 
         def _read_envelope() -> Any:
@@ -304,7 +342,7 @@ class SDMStorage(RecoveryStorageMixin):
             except (OSError, UnicodeError, json.JSONDecodeError) as err:
                 raise OSError("sdm_storage_write_verification_failed") from err
 
-        envelope = await async_add_executor_job_and_wait(self._hass, _read_envelope)
+        envelope = await _async_executor_step("store_file_readback", _read_envelope)
         if (
             not isinstance(envelope, dict)
             or envelope.get("version") != self._store.version
@@ -313,6 +351,10 @@ class SDMStorage(RecoveryStorageMixin):
             or envelope.get("data") != expected_data
         ):
             raise OSError("sdm_storage_write_verification_failed")
+        _LOGGER.info(
+            "SDM storage save verified: %s total_ms=%.1f",
+            operation, (time.perf_counter() - save_started) * 1000,
+        )
 
     async def async_save(self) -> None:
         """Sla de huidige gegevens op en controleer de echte opslag."""
