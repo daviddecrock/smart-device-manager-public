@@ -256,7 +256,7 @@ async def test_legacy_fallback_does_not_constrain_primary_replacement_candidates
     assert proposals[0]["source_role"] == "primary"
 
 
-async def test_zigbee_button_candidate_cannot_share_device_with_fallback(
+async def test_legacy_button_fallback_is_inert_for_replacement_candidates(
     hass: HomeAssistant,
 ):
     data = {
@@ -312,9 +312,10 @@ async def test_zigbee_button_candidate_cannot_share_device_with_fallback(
     proposals = find_replacement_candidates(hass, entry)
 
     assert len(proposals) == 1
-    assert [item["entity_id"] for item in proposals[0]["candidates"]] == [
-        "echte_vervanger"
-    ]
+    assert proposals[0]["source_role"] == "primary"
+    assert {item["entity_id"] for item in proposals[0]["candidates"]} == {
+        "reserve_knop", "ander_kanaal_reserve", "echte_vervanger"
+    }
 
 
 async def test_recently_unavailable_source_waits_five_minutes(hass: HomeAssistant):

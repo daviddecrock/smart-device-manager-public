@@ -1205,8 +1205,11 @@ test("rapid duplicate rollback clicks send only one request", async () => {
   let rollbackCalls = 0;
   panel._hass = {
     callWS: async (message) => {
-      assert.equal(message.type, "smart_device_manager/yaml_migration_rollback");
       assert.equal(message.transaction_id, "verified-id");
+      if (message.type === "smart_device_manager/yaml_migration_rollback_missing_components_preview") {
+        return { success: true, missing_components: [], can_skip: false };
+      }
+      assert.equal(message.type, "smart_device_manager/yaml_migration_rollback");
       rollbackCalls += 1;
       signalCallStarted();
       return new Promise((resolve) => { resolveRequest = resolve; });
@@ -1257,6 +1260,9 @@ test("rollback reports success when the WebSocket confirmation is lost after dur
   panel._askRecoveryArtifactsChoice = async () => true;
   panel._hass = {
     callWS: async (message) => {
+      if (message.type === "smart_device_manager/yaml_migration_rollback_missing_components_preview") {
+        return { success: true, missing_components: [], can_skip: false };
+      }
       assert.equal(message.type, "smart_device_manager/yaml_migration_rollback");
       throw new Error("websocket confirmation lost");
     },
@@ -1291,8 +1297,11 @@ test("successful rollback retry refreshes migration discovery after restoring gr
   panel._load = async (...args) => refreshes.push(args);
   panel._hass = {
     callWS: async (message) => {
-      assert.equal(message.type, "smart_device_manager/yaml_migration_rollback");
       assert.equal(message.transaction_id, "group-rollback");
+      if (message.type === "smart_device_manager/yaml_migration_rollback_missing_components_preview") {
+        return { success: true, missing_components: [], can_skip: false };
+      }
+      assert.equal(message.type, "smart_device_manager/yaml_migration_rollback");
       return {
         success: true, status: "rolled_back",
         rollback_verification: { success: true, partial: false },
@@ -1552,9 +1561,9 @@ test("annuleren van een migratiedialoog laat een latere response geen nieuw dial
 });
 
 
-test("logbook data is included in the complete overview request", async () => {
+test("opening the logbook requests and loads logbook data", async () => {
   const panel = Object.create(SdmPanel.prototype);
-  panel._tab = "overview";
+  panel._tab = "logbook";
   panel._data = null;
   panel._error = false;
   panel._loading = false;
@@ -1587,8 +1596,8 @@ test("logbook data is included in the complete overview request", async () => {
   await panel._load(true);
 
   assert.equal(request.type, "smart_device_manager/overview");
-  assert.equal(request.include_discovery, true);
-  assert.equal(request.include_logical_details, true);
+  assert.equal(request.include_discovery, false);
+  assert.equal(request.include_logical_details, false);
   assert.equal(request.include_logbook, true);
   assert.equal(panel._data.sdm_log_events[0].id, "new-event");
   assert.equal(panel._data.migration_recovery[0].id, "transaction-1");
@@ -1596,7 +1605,7 @@ test("logbook data is included in the complete overview request", async () => {
   assert.equal(panel._logbookError, false);
 });
 
-test("failed full refresh keeps last known logbook and recovery data", async () => {
+test("failed logbook refresh keeps last known data and discovery badge", async () => {
   const panel = Object.create(SdmPanel.prototype);
   panel._tab = "logbook";
   panel._data = {
@@ -1619,7 +1628,7 @@ test("failed full refresh keeps last known logbook and recovery data", async () 
   assert.equal(panel._data.sdm_log_events[0].id, "last-good-event");
   assert.equal(panel._data.migration_recovery[0].id, "last-good-transaction");
   assert.equal(panel._logbookError, true);
-  assert.equal(panel._migrationBadgeLoaded, false);
+  assert.equal(panel._migrationBadgeLoaded, true);
 });
 
 test("complete refresh requests are coalesced and fetch again after completion", async () => {
@@ -1690,6 +1699,96 @@ test("opening logbook uses the already loaded complete snapshot", () => {
 
   assert.equal(calls, 0);
   assert.equal(panel._tab, "logbook");
+});
+
+
+
+test("logical view enables whole-device migration on a singleton function card", () => {
+  const panel = Object.create(SdmPanel.prototype);
+  const device = {
+    id: "logical-one",
+    name: "Enkele functie",
+    type: "sensor",
+    entity_id: "sensor.sdm_enkele_functie",
+    sources: [{ kind: "entity", id: "sensor.fysiek", ignored: false }],
+  };
+  let receivedOptions;
+  panel._data = { logical_devices: [device], migration_recovery: [] };
+  panel._filter = { logical: "all" };
+  panel._search = { logical: "" };
+  panel._expanded = new Set();
+  panel._replacementBlock = () => "";
+  panel.typeLabel = () => "Sensor";
+  panel._deviceCard = (_device, options) => {
+    receivedOptions = options;
+    return "singleton-card";
+  };
+  panel.t = (key) => key;
+  panel.icon = () => "";
+
+  const html = panel._viewLogical();
+
+  assert.match(html, /singleton-card/);
+  assert.equal(receivedOptions?.showDeviceMigration, true);
+});
+
+test("single-function logical device keeps both source and whole-device migration actions", () => {
+  const panel = Object.create(SdmPanel.prototype);
+  panel._lang = "nl";
+  panel._data = { migration_recovery: [] };
+  panel._deviceStatus = () => ({ cls: "ok", text: "OK" });
+  panel._format = () => "aan";
+  panel._state = () => ({ state: "on" });
+  panel._isUp = () => true;
+  panel.typeLabel = () => "Schakelaar";
+  panel._sourceRows = () => "";
+  panel._capabilityReconciliationBlock = () => "";
+  panel._usageBlock = () => "";
+  panel._canRetryRollback = () => false;
+  panel.t = (key) => key;
+  panel.icon = () => "";
+
+  const device = {
+    id: "logical-single",
+    name: "Enkele sensor",
+    type: "switch",
+    entity_id: "switch.sdm_enkele_sensor",
+    event_types: [],
+    sources: [{ kind: "entity", id: "switch.fysieke_sensor", ignored: false }],
+  };
+  const html = panel._deviceCard(device, { showDeviceMigration: true });
+
+  assert.match(html, /data-action="migration-source"/);
+  assert.match(html, /data-action="migration-device"/);
+  assert.match(html, /data-value="logical-single"/);
+});
+
+test("single-function device migration action is omitted for ignored sources", () => {
+  const panel = Object.create(SdmPanel.prototype);
+  panel._data = { migration_recovery: [] };
+  panel._deviceStatus = () => ({ cls: "ok", text: "OK" });
+  panel._format = () => "aan";
+  panel._state = () => ({ state: "on" });
+  panel._isUp = () => true;
+  panel.typeLabel = () => "Schakelaar";
+  panel._sourceRows = () => "";
+  panel._capabilityReconciliationBlock = () => "";
+  panel._usageBlock = () => "";
+  panel._canRetryRollback = () => false;
+  panel.t = (key) => key;
+  panel.icon = () => "";
+
+  const html = panel._deviceCard({
+    id: "logical-ignored",
+    name: "Genegeerde sensor",
+    type: "switch",
+    entity_id: "switch.sdm_genegeerd",
+    event_types: [],
+    sources: [{ kind: "entity", id: "switch.fysiek_genegeerd", ignored: true }],
+  }, { showDeviceMigration: true });
+
+  assert.doesNotMatch(html, /data-action="migration-device"/);
+  assert.doesNotMatch(html, /data-action="migration-source"/);
 });
 
 test("general migration view omits unlinked Zigbee entities while retaining mixed references", () => {
@@ -1963,6 +2062,38 @@ test("rollback met success maar partial wordt niet als volledig geslaagd beschou
   }), false);
 });
 
+test("recovery center action-needed count excludes successful migrations with rollback available", () => {
+  const panel = Object.create(SdmPanel.prototype);
+  const successfulMigration = { status: "verified", backup_count: 4 };
+  const migrationStillRunning = { status: "applying", backup_count: 4 };
+  const retryableRollback = {
+    status: "rollback_pending",
+    backup_count: 4,
+    rollback_verification: { success: false, partial: true },
+  };
+  const partialRollback = {
+    status: "rolled_back",
+    backup_count: 4,
+    rollback_verification: { success: true, partial: true },
+  };
+  const fullyRolledBack = {
+    status: "rolled_back",
+    backup_count: 4,
+    rollback_terminal: true,
+    rollback_verification: { success: true, partial: false },
+  };
+
+  assert.equal(panel._needsRecoveryAction(successfulMigration), false);
+  assert.equal(panel._needsRecoveryAction(migrationStillRunning), false);
+  assert.equal(panel._needsRecoveryAction(retryableRollback), true);
+  assert.equal(panel._needsRecoveryAction(partialRollback), true);
+  assert.equal(panel._needsRecoveryAction(fullyRolledBack), false);
+  assert.equal(panel._needsRecoveryAction({
+    ...retryableRollback,
+    rollback_in_progress: true,
+  }), false);
+});
+
 test("recovery retry is hidden after backups are deleted", () => {
   const panel = Object.create(SdmPanel.prototype);
   const completedAfterCleanup = {
@@ -1992,4 +2123,103 @@ test("runtime verification failures prevent completed classification", () => {
     partial: false,
     automation_runtime_results: [{ status: "failed" }],
   }), false);
+});
+
+
+test("complete zero-reference full-device migration is allowed as a no-op", () => {
+  assert.match(source, /mig_device_noop_confirm/);
+  assert.match(source, /mig_device_noop_success/);
+  assert.match(source, /\(dlg\.partialMigration && readyCount === 0\)/);
+  assert.match(source, /plan\.status === "nothing_to_migrate"[\s\S]*selectedReadyCount === 0 && plan\.total === 0/);
+  assert.match(source, /result\.no_op \? "mig_device_noop_success" : "mig_device_success"/);
+});
+
+test("pre-existing SDM-only references are preserved in a no-op migration", () => {
+  assert.match(source, /dashboard_preexisting_sdm_reference_count/);
+  assert.match(source, /const noOpMigration = !dlg\.partialMigration[\s\S]*selectedReadyCount === 0 && plan\.total === 0/);
+  assert.match(source, /const preexistingOnlyMigration = !dlg\.partialMigration/);
+  assert.match(source, /mig_preexisting_sdm_notice/);
+});
+
+test("zero-reference no-op status passes the click guard and calls the apply API", async () => {
+  const panel = Object.create(SdmPanel.prototype);
+  panel._dlg = {
+    kind: "migration",
+    busy: false,
+    logicalId: "logical-empty",
+    plan: {
+      status: "nothing_to_migrate",
+      total: 0,
+      ready: 0,
+      blocked: 0,
+      items: [],
+      legacy_device_references: [],
+      legacy_device_references_pending: 0,
+      scan_complete: true,
+      group_scan_complete: true,
+      scan_errors: 0,
+      dashboard_scan_status: "complete",
+      dashboard_blocked: 0,
+      unresolved_dynamic_references: 0,
+      dynamic_references: [],
+      group_reference_ready: 0,
+      group_migration: { items: [] },
+    },
+  };
+  panel.t = (key) => key;
+  panel._renderDialog = () => {};
+  const toasts = [];
+  panel._showToast = (message) => toasts.push(message);
+  const calls = [];
+  panel._hass = {
+    callWS: async (message) => {
+      calls.push(message);
+      return { success: true, status: "verified", no_op: true };
+    },
+  };
+  const refreshes = [];
+  panel._load = async (...args) => refreshes.push(args);
+
+  await panel._applyDeviceMigration();
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].type, "smart_device_manager/yaml_migration_apply_device");
+  assert.equal(calls[0].logical_id, "logical-empty");
+  assert.deepEqual(toasts, ["mig_device_noop_success"]);
+  assert.deepEqual(refreshes, [[true, true]]);
+  assert.equal(panel._dlg, null);
+});
+
+test("zero-reference no-op status remains blocked when any required scan is incomplete", async () => {
+  const panel = Object.create(SdmPanel.prototype);
+  panel._dlg = {
+    kind: "migration",
+    busy: false,
+    logicalId: "logical-incomplete",
+    plan: {
+      status: "nothing_to_migrate",
+      total: 0,
+      ready: 0,
+      blocked: 0,
+      items: [],
+      legacy_device_references: [],
+      legacy_device_references_pending: 0,
+      scan_complete: true,
+      group_scan_complete: false,
+      scan_errors: 0,
+      dashboard_scan_status: "complete",
+      dashboard_blocked: 0,
+      unresolved_dynamic_references: 0,
+      dynamic_references: [],
+      group_reference_ready: 0,
+      group_migration: { items: [] },
+    },
+  };
+  let calls = 0;
+  panel._hass = { callWS: async () => { calls += 1; } };
+
+  await panel._applyDeviceMigration();
+
+  assert.equal(calls, 0);
+  assert.equal(panel._dlg.busy, false);
 });

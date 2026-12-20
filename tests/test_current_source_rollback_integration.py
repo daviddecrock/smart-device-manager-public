@@ -434,7 +434,7 @@ async def test_current_source_rollback_restores_device_target_to_replacement_dev
 
 
 async def test_current_source_rollback_restores_yaml_dashboard_and_group_together(
-    hass, hass_ws_client
+    hass, hass_ws_client, monkeypatch
 ):
     """One current-source rollback keeps YAML, dashboard and group references consistent."""
     from types import SimpleNamespace
@@ -528,6 +528,18 @@ async def test_current_source_rollback_restores_yaml_dashboard_and_group_togethe
     )
     group.add_to_hass(hass)
     object.__setattr__(group, "state", ConfigEntryState.LOADED)
+    group_reload_calls = []
+
+    async def fake_group_reload(entry_id):
+        group_reload_calls.append(entry_id)
+        return True
+
+    # This MockConfigEntry is marked LOADED for orchestration, but it has not
+    # actually been set up by HA's group platform. Simulate the scoped reload
+    # while still verifying that apply and rollback request the correct entry.
+    monkeypatch.setattr(
+        hass.config_entries, "async_reload", fake_group_reload
+    )
     group_reference_id = "current-source-combined-group-member"
     group_references = [{
         "item_id": group_reference_id,
@@ -600,6 +612,9 @@ async def test_current_source_rollback_restores_yaml_dashboard_and_group_togethe
     assert response["success"] is True, response
     assert response["result"]["status"] == "rolled_back", response["result"]
     assert response["result"]["rollback_verification"]["success"] is True
+    # Source replacement may also reload the SDM entry; assert the group
+    # entry itself is reloaded once during apply and once during rollback.
+    assert group_reload_calls.count(group.entry_id) == 2
 
     assert yaml_path.read_text(encoding="utf-8") == original_yaml.replace(
         old_source, new_source

@@ -100,21 +100,141 @@ test("frontend detects a stale Python WebSocket contract and refuses rollback", 
   assert.equal(toast, "api_contract_mismatch");
 });
 
-test("panel loads the complete overview in one WebSocket request", () => {
-  const loadStart = source.indexOf("async _load(");
-  const loadEnd = source.indexOf("async _refreshRecoveryHistory", loadStart);
-  assert.notEqual(loadStart, -1, "overview loader must exist");
-  assert.notEqual(loadEnd, -1, "overview loader boundary must exist");
-  const loader = source.slice(loadStart, loadEnd);
+test("panel scopes overview requests to the active tab", () => {
+  const panel = Object.create(SdmPanel.prototype);
+  panel._data = null;
+  panel._tab = "overview";
+  assert.equal(JSON.stringify(panel._overviewRequestOptions()), JSON.stringify({
+    include_discovery: false,
+    include_logical_details: false,
+    include_logbook: false,
+  }));
 
-  assert.equal(
-    (loader.match(/this\._hass\.callWS\(/g) || []).length,
-    1,
-    "one panel load must issue exactly one overview request",
+  panel._tab = "logical";
+  assert.equal(JSON.stringify(panel._overviewRequestOptions()), JSON.stringify({
+    include_discovery: false,
+    include_logical_details: true,
+    include_logbook: false,
+  }));
+
+  panel._tab = "migration";
+  assert.equal(JSON.stringify(panel._overviewRequestOptions()), JSON.stringify({
+    include_discovery: true,
+    include_logical_details: true,
+    include_logbook: false,
+  }));
+
+  panel._tab = "logbook";
+  assert.equal(JSON.stringify(panel._overviewRequestOptions()), JSON.stringify({
+    include_discovery: false,
+    include_logical_details: false,
+    include_logbook: true,
+  }));
+
+  panel._data = {
+    discovery_loaded: true,
+    logical_details_loaded: true,
+    logbook_loaded: true,
+  };
+  panel._tab = "overview";
+  assert.equal(JSON.stringify(panel._overviewRequestOptions()), JSON.stringify({
+    include_discovery: false,
+    include_logical_details: false,
+    include_logbook: false,
+  }));
+});
+
+test("overview refresh does not reload inventories and retains previously loaded sections", () => {
+  const panel = Object.create(SdmPanel.prototype);
+  const oldLogicalDevices = [{ entity_id: "light.sdm_test", dashboards: ["Main"] }];
+  const oldDashboardReferences = { scan_status: "complete", references: [{ entity_id: "light.test" }] };
+  const oldMigrationPlan = { status: "ready", total: 1 };
+  const oldLogEvents = [{ id: "event-1" }];
+  const oldRecovery = [{ id: "transaction-1" }];
+  panel._data = {
+    discovery_loaded: true,
+    logical_details_loaded: true,
+    logbook_loaded: true,
+    logical_devices: oldLogicalDevices,
+    dashboards: { scan_status: "complete", scanned: ["Main"] },
+    dashboard_entity_references: oldDashboardReferences,
+    configuration_discovery: { yaml_entity_references: { references: ["sensor.test"] } },
+    yaml_migration_plan: oldMigrationPlan,
+    ui_group_helpers: { scan_status: "complete", items: ["group.test"] },
+    sdm_log_events: oldLogEvents,
+    migration_recovery: oldRecovery,
+  };
+
+  const refreshed = panel._mergeOverviewData({
+    discovery_loaded: false,
+    logical_details_loaded: false,
+    logbook_loaded: false,
+    logical_devices: [],
+    dashboards: { scan_status: "not_loaded", scanned: [] },
+    dashboard_entity_references: { scan_status: "not_loaded", references: [] },
+    configuration_discovery: {},
+    yaml_migration_plan: { status: "not_loaded" },
+    ui_group_helpers: { scan_status: "not_loaded", items: [] },
+    sdm_log_events: [],
+    migration_recovery: [],
+    ha: { devices: 12, entities: 34 },
+  }, {
+    include_discovery: false,
+    include_logical_details: false,
+    include_logbook: false,
+  });
+
+  assert.deepEqual(refreshed.ha, { devices: 12, entities: 34 });
+  assert.equal(refreshed.discovery_loaded, true);
+  assert.equal(refreshed.logical_details_loaded, true);
+  assert.equal(refreshed.logbook_loaded, true);
+  assert.equal(refreshed.logical_devices, oldLogicalDevices);
+  assert.equal(refreshed.dashboard_entity_references, oldDashboardReferences);
+  assert.equal(refreshed.yaml_migration_plan, oldMigrationPlan);
+  assert.equal(refreshed.sdm_log_events, oldLogEvents);
+  assert.equal(refreshed.migration_recovery, oldRecovery);
+});
+
+test("one panel load issues one overview request with scoped options", async () => {
+  const requests = [];
+  const panel = Object.create(SdmPanel.prototype);
+  panel._hass = {
+    async callWS(request) {
+      requests.push(request);
+      return {
+        version: "test",
+        discovery_loaded: false,
+        logical_details_loaded: false,
+        logbook_loaded: false,
+        logical_devices: [],
+        zigbee_devices: [],
+      };
+    },
+  };
+  panel._renderAll = () => {};
+  panel._data = null;
+  panel._error = false;
+  panel._tab = "overview";
+  panel._loading = false;
+  panel._loadInFlight = false;
+  panel._loadQueued = false;
+  panel._loadQueuedForceRefresh = false;
+  panel._migrationBadgeLoaded = false;
+  panel._migrationBadgeCount = 0;
+  panel._scheduleStartupRefresh = () => {};
+  panel.t = (key) => key;
+  panel.shadowRoot = { getElementById: () => ({ textContent: "" }) };
+
+  await panel._load();
+
+  assert.equal(requests.length, 1);
+  assert.deepEqual(
+    [requests[0].include_discovery, requests[0].include_logical_details, requests[0].include_logbook],
+    [false, false, false],
   );
-  assert.match(loader, /include_discovery:\s*true/);
-  assert.match(loader, /include_logical_details:\s*true/);
-  assert.match(loader, /include_logbook:\s*true/);
+  assert.equal(panel._data.discovery_loaded, false);
+  assert.equal(panel._data.logical_details_loaded, false);
+  assert.equal(panel._data.logbook_loaded, false);
 });
 
 
@@ -230,6 +350,58 @@ test("capability labels render separately from their wrapping chips", () => {
     html,
     /<div class="capability-row" style="margin-top:5px"><span class="muted small">Removed:<\/span><div class="capability-values"><span class="chip neutral">effect<\/span><\/div><\/div>/,
   );
+});
+
+test("multi-select fields render independent checkboxes and submit every selection", () => {
+  const panel = Object.create(SdmPanel.prototype);
+  panel._dlg = { values: { energy_history_sources: ["sensor.import", "sensor.export"] } };
+  panel.t = (key) => key;
+
+  const html = panel._fieldHtml({
+    name: "energy_history_sources",
+    required: false,
+    selector: {
+      select: {
+        multiple: true,
+        options: [
+          { value: "sensor.import", label: "Import" },
+          { value: "sensor.export", label: "Export" },
+          { value: "sensor.phase_1", label: "Phase 1" },
+          { value: "sensor.phase_2", label: "Phase 2" },
+        ],
+      },
+    },
+  }, {});
+
+  assert.match(html, /role="group" aria-label="f_energy_history_sources"/);
+  assert.equal((html.match(/type="checkbox"/g) || []).length, 4);
+  assert.match(html, /value="sensor\.import" checked/);
+  assert.match(html, /value="sensor\.export" checked/);
+  assert.doesNotMatch(html, /value="sensor\.phase_1" checked/);
+  assert.doesNotMatch(html, /<select/);
+
+  const checkboxes = [
+    { dataset: { field: "energy_history_sources", multiValue: "true" }, value: "sensor.import", checked: true },
+    { dataset: { field: "energy_history_sources", multiValue: "true" }, value: "sensor.export", checked: true },
+    { dataset: { field: "energy_history_sources", multiValue: "true" }, value: "sensor.phase_1", checked: false },
+    { dataset: { field: "energy_history_sources", multiValue: "true" }, value: "sensor.phase_2", checked: false },
+  ];
+  const root = { querySelectorAll: () => checkboxes };
+  panel.shadowRoot = { getElementById: () => root };
+  assert.equal(
+    JSON.stringify(panel._collectValues()),
+    JSON.stringify({ energy_history_sources: ["sensor.import", "sensor.export"] }),
+  );
+});
+
+test("empty multi-select fields are omitted from submitted flow values", () => {
+  const panel = Object.create(SdmPanel.prototype);
+  const checkboxes = [
+    { dataset: { field: "energy_history_sources", multiValue: "true" }, value: "sensor.import", checked: false },
+    { dataset: { field: "energy_history_sources", multiValue: "true" }, value: "sensor.export", checked: false },
+  ];
+  panel.shadowRoot = { getElementById: () => ({ querySelectorAll: () => checkboxes }) };
+  assert.equal(JSON.stringify(panel._collectValues()), "{}");
 });
 
 test("entity selectors render a touch-friendly searchable option list", () => {
@@ -350,12 +522,12 @@ test("clicking inside an open entity picker does not close it", () => {
   assert.equal(renders, 0);
 });
 
-test("the first overview request loads the complete inventory and migration badge", () => {
-  assert.match(source, /include_discovery: true/);
-  assert.match(source, /include_logical_details: true/);
-  assert.match(source, /include_logbook: true/);
+test("the overview tab does not request discovery or logbook data eagerly", () => {
+  assert.match(source, /_overviewRequestOptions\(\)/);
+  assert.match(source, /includeDiscovery = tab === "migration" \|\| tab === "groups"/);
+  assert.doesNotMatch(source, /includeDiscovery = this\._data/);
+  assert.match(source, /inventory_not_loaded/);
   assert.match(source, /migration: this\._migrationBadgeLoaded \? this\._migrationBadgeCount : "…"/);
-  assert.doesNotMatch(source, /async _loadLogbook\(/);
 });
 
 test("manual attention references never enter the migration progress badge", () => {
@@ -400,20 +572,34 @@ test("legacy device_id references are contextualized to their matched SDM device
   assert.deepEqual(panel._legacyDeviceReferences("unknown"), []);
 });
 
-test("all tab data is requested in the same complete overview call", () => {
-  assert.match(source, /include_discovery: true/);
-  assert.match(source, /include_logical_details: true/);
-  assert.match(source, /include_logbook: true/);
-  assert.match(source, /if \(action === "tab"\)[\s\S]*this\._renderAll\(\);/);
+test("opening a tab loads only its missing data section", async () => {
+  const panel = Object.create(SdmPanel.prototype);
+  const calls = [];
+  panel._tab = "overview";
+  panel._data = {
+    discovery_loaded: false,
+    logical_details_loaded: false,
+    logbook_loaded: false,
+  };
+  panel._saveTab = () => {};
+  panel._renderAll = () => {};
+  panel._load = (silent) => { calls.push(silent); };
+
+  await panel._onClick({
+    target: { closest: () => ({ dataset: { action: "tab", value: "migration" } }) },
+  });
+  assert.deepEqual(calls, [true]);
+  assert.equal(panel._tab, "migration");
+
+  panel._data.discovery_loaded = true;
+  await panel._onClick({
+    target: { closest: () => ({ dataset: { action: "tab", value: "logbook" } }) },
+  });
+  assert.deepEqual(calls, [true, true]);
+  assert.equal(panel._tab, "logbook");
 });
 
-test("opening the logbook tab does not start a second data request", () => {
-  assert.doesNotMatch(source, /async _loadLogbook\(/);
-  assert.match(source, /if \(action === "tab"\)[\s\S]*this\._renderAll\(\);/);
-  assert.match(source, /include_logbook: true/);
-});
-
-test("one full overview request supplies overview, discovery, logical details and logbook", async () => {
+test("loaded tab sections are retained when another section is requested", async () => {
   const requests = [];
   const panel = Object.create(SdmPanel.prototype);
   panel._hass = {
@@ -421,9 +607,9 @@ test("one full overview request supplies overview, discovery, logical details an
       requests.push(request);
       return {
         version: "test",
-        discovery_loaded: true,
-        logical_details_loaded: true,
-        logbook_loaded: true,
+        discovery_loaded: request.include_discovery,
+        logical_details_loaded: request.include_logical_details,
+        logbook_loaded: request.include_logbook,
         logical_devices: [],
         zigbee_devices: [],
         sdm_log_events: [],
@@ -441,16 +627,29 @@ test("one full overview request supplies overview, discovery, logical details an
   panel._loadQueuedForceRefresh = false;
   panel._migrationBadgeLoaded = false;
   panel._migrationBadgeCount = 0;
-  panel._migration = () => ({ todo: [] });
+  panel._scheduleStartupRefresh = () => {};
+  panel._migrationPhysicalGroups = () => ({ physical: [], logical: [] });
   panel.t = (key) => key;
   panel.shadowRoot = { getElementById: () => ({ textContent: "" }) };
 
   await panel._load();
+  panel._tab = "migration";
+  await panel._load(true);
+  panel._tab = "logbook";
+  await panel._load(true);
 
-  assert.equal(requests.length, 1);
+  assert.equal(requests.length, 3);
   assert.deepEqual(
-    [requests[0].include_discovery, requests[0].include_logical_details, requests[0].include_logbook],
-    [true, true, true],
+    requests.map((request) => [
+      request.include_discovery,
+      request.include_logical_details,
+      request.include_logbook,
+    ]),
+    [
+      [false, false, false],
+      [true, true, false],
+      [false, false, true],
+    ],
   );
   assert.equal(panel._data.logbook_loaded, true);
   assert.equal(panel._data.logical_details_loaded, true);
@@ -462,6 +661,11 @@ test("switching between tabs uses the already loaded snapshot", () => {
   const panel = Object.create(SdmPanel.prototype);
   let requests = 0;
   panel._tab = "overview";
+  panel._data = {
+    logical_details_loaded: true,
+    discovery_loaded: true,
+    logbook_loaded: true,
+  };
   panel._saveTab = () => {};
   panel._renderAll = () => {};
   panel._load = () => { requests += 1; };
@@ -704,7 +908,7 @@ test("overview requests are serialized and queued post-change refreshes run afte
   await first;
 
   assert.equal(requests.length, 2, "the queued tab request must run after the first");
-  assert.equal(requests[1].include_discovery, true);
+  assert.equal(requests[1].include_discovery, false);
   assert.equal(panel._loadInFlight, true);
 
   resolvers[1]({ version: "groups", discovery_loaded: true });
@@ -2086,7 +2290,7 @@ test("whole-device replacement apply sends the exact preview token and capabilit
   assert.notEqual(end, -1);
   const method = source.slice(start, end);
   assert.match(method, /preview_token:\s*dlg\.preview\.preview_token/);
-  assert.match(method, /candidate_entities:\s*dlg\.candidateEntities/);
+  assert.match(method, /candidate_entities:\s*dlg\.preview\?\.replacement_kind === "zigbee_button" \? \{\} : dlg\.candidateEntities/);
   assert.match(method, /missing_capability_ids:\s*skipped/);
   assert.match(source, /wholeReplacementCapability/);
   assert.match(source, /wholeReplacementDevice/);
@@ -2096,7 +2300,7 @@ test("single and grouped logical-device cards expose parent-level replacement an
   assert.match(source, /const wholeActions = options\.hideWholeActions \? ""/);
   assert.match(source, /data-action="whole-replacement-start" data-value="\$\{esc\(parentId\)\}"/);
   assert.match(source, /data-action="logical-delete-start" data-value="\$\{esc\(parentId\)\}"/);
-  assert.match(source, /children\.map\(\(child\) => this\._deviceCard\(child, \{ hideMigration: Boolean\(groupRecovery\), hideWholeActions: true \}\)\)/);
+  assert.match(source, /children\.map\(\(child\) => this\._deviceCard\(child, \{ hideMigration: Boolean\(groupRecovery\), hideWholeActions: true, hideVisibilityControl: true \}\)\)/);
   assert.match(source, /<div class="foot">\$\{deviceMigrationAction\}[\s\S]*?data-action="whole-replacement-start"/);
 });
 
@@ -2188,19 +2392,77 @@ test("whole-device replacement keeps the wizard open and displays apply errors",
   assert.ok(renders >= 1);
 });
 
-test("whole-device replacement explains why button and event devices are blocked", async () => {
+test("Zigbee button replacement preserves logical events and submits explicit action mapping", async () => {
   const panel = Object.create(SdmPanel.prototype);
-  let toast = "";
+  let applyRequest = null;
   panel._hass = {
-    async callWS() { throw { code: "whole_replacement_button_not_supported" }; },
+    async callWS(request) {
+      if (request.type.endsWith("_preview")) {
+        return {
+          replacement_kind: "zigbee_button",
+          preview_token: "button-preview",
+          capabilities: [{ logical_id: "button-cap", event_types: ["press", "double"] }],
+          current_action_map: { single: "press" },
+          devices: [{
+            device_id: "0x02", name: "Nieuwe knop", manufacturer: "Moes",
+            model: "X", actions: ["single", "toggle", "long", "quadruple"],
+          }],
+        };
+      }
+      applyRequest = request;
+      return { success: true };
+    },
   };
   panel._renderDialog = () => {};
-  panel._showToast = (message) => { toast = message; };
+  panel._showToast = () => {};
+  panel._load = async () => {};
 
   await panel._startWholeReplacement("logical-button-parent");
-  assert.match(toast, /knop-\/eventapparaten wordt nog niet ondersteund/);
-  assert.match(toast, /bestaande knopconfiguratie/);
-  assert.equal(panel._dlg, null);
+  assert.equal(panel._dlg.kind, "whole-replacement-button");
+  panel._onChange({ target: {
+    dataset: { wholeReplacementDevice: "" },
+    value: "0x02",
+  } });
+  assert.equal(JSON.stringify(panel._dlg.actionMapping), JSON.stringify({ press: "single" }));
+  assert.equal(JSON.stringify(panel._dlg.newActions), JSON.stringify([]));
+  panel._onChange({ target: {
+    dataset: { wholeReplacementAction: "press" },
+    value: "toggle",
+  } });
+  panel._onChange({ target: {
+    dataset: { wholeReplacementAction: "double" },
+    value: "long",
+  } });
+  assert.equal(JSON.stringify(panel._dlg.actionMapping), JSON.stringify({ press: "toggle", double: "long" }));
+
+  let toast = "";
+  panel._showToast = (message) => { toast = message; };
+  panel._onChange({ target: {
+    dataset: { wholeReplacementAction: "double" },
+    value: "toggle",
+  } });
+  await panel._applyWholeReplacement();
+  assert.match(toast, /maar aan één bestaand SDM-eventtype/);
+  assert.equal(applyRequest, null);
+  panel._onChange({ target: {
+    dataset: { wholeReplacementAction: "double" },
+    value: "long",
+  } });
+  panel._onChange({ target: {
+    dataset: { wholeReplacementNewAction: "quadruple" },
+    checked: true,
+  } });
+  assert.equal(JSON.stringify(panel._dlg.newActions), JSON.stringify(["quadruple"]));
+
+  await panel._commitWholeReplacement([]);
+  assert.equal(applyRequest.candidate_device_id, "0x02");
+  assert.equal(JSON.stringify(applyRequest.candidate_entities), JSON.stringify({}));
+  assert.equal(JSON.stringify(applyRequest.missing_capability_ids), JSON.stringify([]));
+  assert.equal(JSON.stringify(applyRequest.button_action_mapping), JSON.stringify({
+    toggle: "press",
+    long: "double",
+  }));
+  assert.equal(JSON.stringify(applyRequest.button_new_event_types), JSON.stringify(["quadruple"]));
 });
 
 

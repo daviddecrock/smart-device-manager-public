@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import logging
 import stat
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -12,6 +13,50 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from custom_components.smart_device_manager.core.storage import SDMStorage
+
+
+async def test_recovery_persistence_logs_lock_write_and_readback(hass, caplog) -> None:
+    storage = SDMStorage(hass)
+    await storage.async_load()
+    caplog.set_level(logging.INFO)
+
+    await storage.async_create_recovery_transaction(
+        scope=["automations.yaml"],
+        include_dashboards=False,
+    )
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "SDM storage mutation waiting for lock: recovery_transaction_create" in message
+        for message in messages
+    )
+    assert any(
+        "SDM storage mutation lock acquired: recovery_transaction_create" in message
+        for message in messages
+    )
+    assert any(
+        "SDM storage save started: recovery_transaction_create" in message
+        for message in messages
+    )
+    assert any(
+        "SDM storage executor worker started: operation=recovery_transaction_create step=store_file_write"
+        in message
+        for message in messages
+    )
+    assert any(
+        "SDM storage executor worker completed: operation=recovery_transaction_create step=store_file_write"
+        in message
+        for message in messages
+    )
+    assert any(
+        "SDM storage executor worker completed: operation=recovery_transaction_create step=store_file_readback"
+        in message
+        for message in messages
+    )
+    assert any(
+        "SDM storage save verified: recovery_transaction_create" in message
+        for message in messages
+    )
 
 
 async def test_recovery_transaction_and_backup_survive_reload(hass) -> None:
@@ -328,7 +373,7 @@ async def test_cancelled_storage_save_restores_in_memory_snapshot(hass, monkeypa
     before = copy.deepcopy(storage.data)
     save_started = asyncio.Event()
 
-    async def blocked_save() -> None:
+    async def blocked_save(*, operation: str = "storage_mutation") -> None:
         save_started.set()
         await asyncio.Event().wait()
 

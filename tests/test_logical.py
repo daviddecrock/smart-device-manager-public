@@ -11,9 +11,10 @@ from pytest_homeassistant.common import (
 from custom_components.smart_device_manager.const import (
     CONF_LOGICAL_DEVICE_ORIGIN_ID,
     CONF_LOGICAL_DEVICE_ORIGIN_SOURCE_ID,
-    CONF_LOGICAL_DEVICE_PARENT_ID,
     CONF_PARTIAL_MIGRATION_DEVICE,
     CONF_SOURCE_PRIMARY,
+    CONF_HIDE_SOURCE_ENTITY,
+    CONF_SOURCE_ENTITY_HIDDEN_ID,
     DOMAIN,
 )
 
@@ -148,6 +149,7 @@ async def test_add_flow_and_validation(hass: HomeAssistant) -> None:
     keys = [str(key) for key in result["data_schema"].schema]
     assert "source_primary" in keys
     assert "source_fallback" not in keys
+    assert CONF_HIDE_SOURCE_ENTITY not in keys
     result = await hass.config_entries.subentries.async_configure(
         result["flow_id"], {"source_primary": "switch.a"}
     )
@@ -156,14 +158,14 @@ async def test_add_flow_and_validation(hass: HomeAssistant) -> None:
     assert hass.states.get("switch.sdm_test_lamp") is not None
 
 
-def test_only_button_logical_devices_offer_an_additional_physical_source() -> None:
+def test_no_logical_device_offers_a_fallback_source() -> None:
     from custom_components.smart_device_manager.config_flow import _source_schema
     from custom_components.smart_device_manager.const import LOGICAL_TYPES
 
     for type_key in LOGICAL_TYPES:
         options = ["knop_a", "knop_b"] if type_key == "button" else None
         keys = [str(key) for key in _source_schema(type_key, False, options).schema]
-        assert ("source_fallback" in keys) is (type_key == "button"), type_key
+        assert "source_fallback" not in keys, type_key
 
 
 def test_zigbee_button_sources_compare_ieee_identity(hass: HomeAssistant) -> None:
@@ -822,11 +824,8 @@ async def test_physical_device_flow_creates_all_capabilities_together(
     duplicate = await hass.config_entries.subentries.async_configure(
         duplicate["flow_id"], {"creation_mode": "device"}
     )
-    duplicate = await hass.config_entries.subentries.async_configure(
-        duplicate["flow_id"], {"device_id": device.id}
-    )
     assert duplicate["type"] == "abort"
-    assert duplicate["reason"] == "device_sources_already_linked"
+    assert duplicate["reason"] == "no_compatible_devices"
     assert len(entry.subentries) == 2
 
 async def test_device_flow_creates_nothing_when_a_supported_sibling_is_unavailable(
@@ -951,10 +950,10 @@ async def test_device_flow_does_not_partially_save_if_bulk_update_fails(
     )
 
 
-async def test_device_flow_extends_existing_logical_parent_with_missing_capabilities(
+async def test_device_flow_hides_device_with_partially_linked_logical_parent(
     hass: HomeAssistant,
 ) -> None:
-    """A partly linked physical device extends its existing SDM parent."""
+    """A partly linked physical device is hidden from the add-device flow."""
     hue_entry = MockConfigEntry(domain="hue", title="Philips Hue")
     hue_entry.add_to_hass(hass)
     device = dr.async_get(hass).async_get_or_create(
@@ -984,56 +983,23 @@ async def test_device_flow_extends_existing_logical_parent_with_missing_capabili
     entry = await _setup(
         hass, [_sub("Hue beweging", "binary_sensor", "binary_sensor.hue_partial_motion")]
     )
-    parent_id = next(iter(entry.subentries))
+    original_subentries = set(entry.subentries)
     flow = await hass.config_entries.subentries.async_init(
         (entry.entry_id, "logical_device"), context={"source": "user"}
     )
     result = await hass.config_entries.subentries.async_configure(
         flow["flow_id"], {"creation_mode": "device"}
     )
-    result = await hass.config_entries.subentries.async_configure(
-        result["flow_id"], {"device_id": device.id}
-    )
-    assert result["type"] == "form" and result["step_id"] == "device_confirm"
-    assert "Temperatuur" in result["description_placeholders"]["capability_list"]
-    assert "Beweging" not in result["description_placeholders"]["capability_list"]
 
-    result = await hass.config_entries.subentries.async_configure(
-        result["flow_id"], {"name": "Hue bewegingssensor"}
-    )
-    assert result["type"] == "abort" and result["reason"] == "device_created"
-    await hass.async_block_till_done()
-
-    assert len(entry.subentries) == 2
-    child = next(
-        item for key, item in entry.subentries.items() if key != parent_id
-    )
-    assert child.data["logical_device_parent_id"] == parent_id
-    assert child.data["source_primary"] == "sensor.hue_partial_temperature"
-    assert child.unique_id is None
-
-    entity_registry = er.async_get(hass)
-    motion_state = next(
-        state for state in hass.states.async_all()
-        if state.attributes.get("bron_actief") == "binary_sensor.hue_partial_motion"
-    )
-    temperature_state = next(
-        state for state in hass.states.async_all()
-        if state.attributes.get("bron_actief") == "sensor.hue_partial_temperature"
-    )
-    motion = entity_registry.async_get(motion_state.entity_id)
-    temperature = entity_registry.async_get(temperature_state.entity_id)
-    assert motion is not None and temperature is not None
-    assert motion.device_id == temperature.device_id
-    assert motion.config_subentry_id == parent_id
-    assert temperature.config_subentry_id == parent_id
+    assert result["type"] == "abort"
+    assert result["reason"] == "no_compatible_devices"
+    assert set(entry.subentries) == original_subentries
 
 
-
-async def test_device_flow_adds_missing_capabilities_to_existing_partial_child(
+async def test_device_flow_hides_device_with_partially_linked_child(
     hass: HomeAssistant,
 ) -> None:
-    """Missing capabilities of the same HA device extend the partial child."""
+    """A device linked through a partial child is hidden from device addition."""
     hue_entry = MockConfigEntry(domain="hue", title="Philips Hue")
     hue_entry.add_to_hass(hass)
     device = dr.async_get(hass).async_get_or_create(
@@ -1081,60 +1047,23 @@ async def test_device_flow_adds_missing_capabilities_to_existing_partial_child(
     hass.config_entries.async_add_subentry(entry, child_root)
     await hass.async_block_till_done()
 
+    original_subentries = set(entry.subentries)
     flow = await hass.config_entries.subentries.async_init(
         (entry.entry_id, "logical_device"), context={"source": "user"}
     )
     result = await hass.config_entries.subentries.async_configure(
         flow["flow_id"], {"creation_mode": "device"}
     )
-    result = await hass.config_entries.subentries.async_configure(
-        result["flow_id"], {"device_id": device.id}
-    )
-    assert result["type"] == "form" and result["step_id"] == "device_confirm"
-    assert "Temperatuur" in result["description_placeholders"]["capability_list"]
-    assert "Beweging" not in result["description_placeholders"]["capability_list"]
 
-    result = await hass.config_entries.subentries.async_configure(
-        result["flow_id"], {"name": "Hue bewegingssensor"}
-    )
-    assert result["type"] == "abort" and result["reason"] == "device_created"
-    await hass.async_block_till_done()
-
-    child_temperature = next(
-        item for item in entry.subentries.values()
-        if item.data.get(CONF_SOURCE_PRIMARY) == "sensor.hue_partial_child_temperature"
-    )
-    assert child_temperature.data[CONF_LOGICAL_DEVICE_PARENT_ID] == child_root.subentry_id
-    assert child_temperature.data[CONF_PARTIAL_MIGRATION_DEVICE] is True
-    assert child_temperature.data[CONF_LOGICAL_DEVICE_ORIGIN_ID] == origin_parent_id
-    assert child_temperature.unique_id is None
-
-    entity_registry = er.async_get(hass)
-    child_motion_state = next(
-        state for state in hass.states.async_all()
-        if state.attributes.get("bron_actief") == "binary_sensor.hue_partial_child_motion"
-        and (
-            entity_registry.async_get(state.entity_id) is not None
-            and entity_registry.async_get(state.entity_id).config_subentry_id
-            == child_root.subentry_id
-        )
-    )
-    temperature_state = next(
-        state for state in hass.states.async_all()
-        if state.attributes.get("bron_actief") == "sensor.hue_partial_child_temperature"
-    )
-    child_motion = entity_registry.async_get(child_motion_state.entity_id)
-    temperature = entity_registry.async_get(temperature_state.entity_id)
-    assert child_motion is not None and temperature is not None
-    assert child_motion.config_subentry_id == child_root.subentry_id
-    assert temperature.config_subentry_id == child_root.subentry_id
-    assert child_motion.device_id == temperature.device_id
+    assert result["type"] == "abort"
+    assert result["reason"] == "no_compatible_devices"
+    assert set(entry.subentries) == original_subentries
 
 
 async def test_device_flow_refuses_to_merge_multiple_existing_logical_parents(
     hass: HomeAssistant,
 ) -> None:
-    """A physical device linked to separate SDM parents must remain separate."""
+    """A device split across SDM parents is hidden from device addition."""
     hue_entry = MockConfigEntry(domain="hue", title="Philips Hue")
     hue_entry.add_to_hass(hass)
     device = dr.async_get(hass).async_get_or_create(
@@ -1175,10 +1104,55 @@ async def test_device_flow_refuses_to_merge_multiple_existing_logical_parents(
     result = await hass.config_entries.subentries.async_configure(
         flow["flow_id"], {"creation_mode": "device"}
     )
-    result = await hass.config_entries.subentries.async_configure(
-        result["flow_id"], {"device_id": device.id}
-    )
 
     assert result["type"] == "abort"
-    assert result["reason"] == "device_split_across_groups"
+    assert result["reason"] == "no_compatible_devices"
     assert set(entry.subentries) == original_subentries
+
+
+async def test_reconfigure_preserves_dashboard_managed_source_visibility(
+    hass: HomeAssistant,
+) -> None:
+    """Changing the source configuration must not clear the dashboard visibility choice."""
+    registry = er.async_get(hass)
+    registry.async_get_or_create(
+        "switch", "test_integration", "physical_switch",
+        suggested_object_id="physical_switch",
+    )
+    hass.states.async_set("switch.physical_switch", "on")
+    entry = await _setup(
+        hass, [_sub("Test switch", "switch", "switch.physical_switch")]
+    )
+    subentry_id = next(iter(entry.subentries))
+    subentry = entry.subentries[subentry_id]
+    updated = dict(subentry.data)
+    updated[CONF_HIDE_SOURCE_ENTITY] = True
+    updated[CONF_SOURCE_ENTITY_HIDDEN_ID] = "switch.physical_switch"
+    registry.async_update_entity(
+        "switch.physical_switch", hidden_by=er.RegistryEntryHider.INTEGRATION
+    )
+    hass.config_entries.async_update_subentry(entry, subentry, data=updated)
+
+    flow = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, "logical_device"),
+        context={"source": "reconfigure", "subentry_id": subentry_id},
+    )
+    assert flow["step_id"] == "reconfigure"
+    field_names = [str(key) for key in flow["data_schema"].schema]
+    assert CONF_HIDE_SOURCE_ENTITY not in field_names
+
+    result = await hass.config_entries.subentries.async_configure(
+        flow["flow_id"],
+        {
+            "name": "Test switch aangepast",
+            "source_primary": "switch.physical_switch",
+        },
+    )
+    assert result["type"] == "abort"
+    await hass.async_block_till_done()
+    physical = registry.async_get("switch.physical_switch")
+    assert physical is not None
+    assert physical.hidden_by == er.RegistryEntryHider.INTEGRATION
+    current = entry.subentries[subentry_id]
+    assert current.data[CONF_HIDE_SOURCE_ENTITY] is True
+    assert current.data[CONF_SOURCE_ENTITY_HIDDEN_ID] == "switch.physical_switch"

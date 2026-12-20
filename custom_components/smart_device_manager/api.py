@@ -11,9 +11,18 @@ from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 
 from .adapters.home_assistant.capabilities import build_device_capability_snapshot
-from .const import CONF_SOURCE_PRIMARY, DOMAIN, SUBENTRY_LOGICAL_DEVICE
+from .const import (
+    CONF_HIDE_SOURCE_ENTITY,
+    CONF_LOGICAL_DEVICE_PARENT_ID,
+    CONF_SOURCE_ENTITY_HIDDEN_ID,
+    CONF_SOURCE_FALLBACK,
+    CONF_SOURCE_PRIMARY,
+    DOMAIN,
+    SUBENTRY_LOGICAL_DEVICE,
+)
 from .overview import (
     async_build_overview,
     manual_yaml_reference_id,
@@ -46,6 +55,7 @@ from .api_yaml_migration import (
     ws_yaml_migration_create_partial_device,
     ws_yaml_migration_preview_device,
     ws_yaml_migration_rollback,
+    ws_yaml_migration_rollback_missing_components_preview,
     ws_yaml_migration_rollback_current_source_preview,
     ws_yaml_migration_rollback_source_status,
     ws_yaml_migration_rollback_preview,
@@ -56,6 +66,7 @@ from .core.migration_execution import (
     _async_apply_yaml_migration_locked,
     async_rollback_yaml_migration,
 )
+from .core.source_visibility import set_source_entity_hidden
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,6 +100,7 @@ def async_register_api(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_replacement_preview)
     websocket_api.async_register_command(hass, ws_replacement_apply)
     websocket_api.async_register_command(hass, ws_replacement_rollback)
+    websocket_api.async_register_command(hass, ws_source_rename_apply)
     websocket_api.async_register_command(hass, ws_whole_replacement_preview)
     websocket_api.async_register_command(hass, ws_whole_replacement_apply)
     websocket_api.async_register_command(hass, ws_logical_delete_preview)
@@ -97,10 +109,12 @@ def async_register_api(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_group_exclusion)
     websocket_api.async_register_command(hass, ws_manual_reference_ignore)
     websocket_api.async_register_command(hass, ws_capability_acknowledge)
+    websocket_api.async_register_command(hass, ws_source_visibility)
     websocket_api.async_register_command(hass, ws_yaml_migration_preview_device)
     websocket_api.async_register_command(hass, ws_yaml_migration_apply_device)
     websocket_api.async_register_command(hass, ws_yaml_migration_create_partial_device)
     websocket_api.async_register_command(hass, ws_yaml_migration_rollback)
+    websocket_api.async_register_command(hass, ws_yaml_migration_rollback_missing_components_preview)
     websocket_api.async_register_command(hass, ws_yaml_migration_rollback_current_source_preview)
     websocket_api.async_register_command(hass, ws_yaml_migration_rollback_source_status)
     websocket_api.async_register_command(hass, ws_yaml_migration_rollback_preview)
@@ -615,3 +629,284 @@ async def ws_capability_acknowledge(
     connection.send_error(
         msg["id"], "not_loaded", "Smart Device Manager is niet geladen"
     )
+
+
+@websocket_api.websocket_command(
+    {
+        "type": f"{DOMAIN}/source_rename_apply",
+        vol.Required("logical_id"): str,
+        vol.Required("source_role"): vol.In(["primary", "fallback"]),
+        vol.Required("old_entity_id"): str,
+        vol.Required("new_entity_id"): str,
+        vol.Required("registry_entry_id"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_source_rename_apply(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Apply a confirmed entity_id rename only when HA registry identity is unchanged."""
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if entry.state is not ConfigEntryState.LOADED:
+            continue
+        storage = entry.runtime_data.storage
+        async with storage.migration_lock:
+            subentry = entry.subentries.get(msg["logical_id"])
+            if subentry is None or subentry.subentry_type != SUBENTRY_LOGICAL_DEVICE:
+                connection.send_error(msg["id"], "not_found", "Logisch SDM-apparaat niet gevonden")
+                return
+    
+            source_key = (
+                CONF_SOURCE_PRIMARY
+                if msg["source_role"] == "primary"
+                else CONF_SOURCE_FALLBACK
+            )
+            pending_records = subentry.data.get("_sdm_pending_source_renames")
+            pending_records = dict(pending_records) if isinstance(pending_records, dict) else {}
+            pending = pending_records.get(msg["source_role"])
+            expected = {
+                "old_entity_id": msg["old_entity_id"],
+                "new_entity_id": msg["new_entity_id"],
+                "registry_entry_id": msg["registry_entry_id"],
+                "source_role": msg["source_role"],
+            }
+            if (
+                not isinstance(pending, dict)
+                or any(pending.get(key) != value for key, value in expected.items())
+                or subentry.data.get(source_key) != msg["old_entity_id"]
+            ):
+                connection.send_error(
+                    msg["id"], "stale_proposal",
+                    "De bron of het hernoemingsvoorstel is intussen gewijzigd. Vernieuw het overzicht.",
+                )
+                return
+    
+            registry = er.async_get(hass)
+            renamed_entry = registry.async_get(msg["new_entity_id"])
+            if (
+                renamed_entry is None
+                or renamed_entry.id != msg["registry_entry_id"]
+                or registry.async_get(msg["old_entity_id"]) is not None
+            ):
+                connection.send_error(
+                    msg["id"], "registry_identity_mismatch",
+                    "Home Assistant bevestigt niet dat dit dezelfde entiteit is. Er is niets gewijzigd.",
+                )
+                return
+    
+            # Do not silently attach a second logical source to an already-used target.
+            for other in entry.subentries.values():
+                if other.subentry_id == subentry.subentry_id:
+                    continue
+                if msg["new_entity_id"] in (
+                    other.data.get(CONF_SOURCE_PRIMARY),
+                    other.data.get(CONF_SOURCE_FALLBACK),
+                ):
+                    connection.send_error(
+                        msg["id"], "source_already_linked",
+                        "De nieuwe entity_id is al aan een ander logisch SDM-apparaat gekoppeld.",
+                    )
+                    return
+    
+            updated = dict(subentry.data)
+            updated[source_key] = msg["new_entity_id"]
+            if updated.get(CONF_SOURCE_ENTITY_HIDDEN_ID) == msg["old_entity_id"]:
+                updated[CONF_SOURCE_ENTITY_HIDDEN_ID] = msg["new_entity_id"]
+            saved_ids = updated.get("_sdm_source_registry_ids")
+            saved_ids = dict(saved_ids) if isinstance(saved_ids, dict) else {}
+            saved_ids[msg["source_role"]] = renamed_entry.id
+            updated["_sdm_source_registry_ids"] = saved_ids
+            pending_records.pop(msg["source_role"], None)
+            if pending_records:
+                updated["_sdm_pending_source_renames"] = pending_records
+            else:
+                updated.pop("_sdm_pending_source_renames", None)
+            try:
+                hass.config_entries.async_update_subentry(entry, subentry, data=updated)
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Could not persist confirmed SDM entity rename")
+                connection.send_error(
+                    msg["id"], "source_rename_persist_failed",
+                    "De nieuwe bron kon niet veilig worden opgeslagen; de oude koppeling is behouden.",
+                )
+                return
+    
+            hass.bus.async_fire("sdm_config_updated")
+            connection.send_result(
+                msg["id"],
+                {
+                    "success": True,
+                    "logical_id": subentry.subentry_id,
+                    "old_entity_id": msg["old_entity_id"],
+                    "new_entity_id": msg["new_entity_id"],
+                },
+            )
+            return
+    
+    connection.send_error(msg["id"], "not_loaded", "Smart Device Manager is niet geladen")
+
+
+@websocket_api.websocket_command({
+    "type": f"{DOMAIN}/source_visibility",
+    vol.Optional("logical_id"): str,
+    vol.Optional("entity_id"): str,
+    vol.Optional("parent_id"): str,
+    vol.Required("hidden"): bool,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_source_visibility(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Hide or restore physical source entities without disabling them."""
+    if msg.get("parent_id"):
+        parent_id = msg["parent_id"]
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            if entry.state is not ConfigEntryState.LOADED:
+                continue
+            async with entry.runtime_data.storage.migration_lock:
+                targets = [
+                    subentry
+                    for subentry in entry.subentries.values()
+                    if subentry.subentry_type == SUBENTRY_LOGICAL_DEVICE
+                    and (
+                        subentry.data.get(CONF_LOGICAL_DEVICE_PARENT_ID)
+                        or subentry.subentry_id
+                    ) == parent_id
+                    and isinstance(subentry.data.get(CONF_SOURCE_PRIMARY), str)
+                ]
+                if not targets:
+                    connection.send_error(msg["id"], "not_found", "Logisch SDM-apparaat niet gevonden")
+                    return
+                registry = er.async_get(hass)
+                applied: list[tuple[Any, dict[str, Any], str, Any]] = []
+                try:
+                    for subentry in targets:
+                        original = dict(subentry.data)
+                        entity_id = original[CONF_SOURCE_PRIMARY]
+                        entity = registry.async_get(entity_id)
+                        if entity is None:
+                            continue
+                        owned_id = original.get(CONF_SOURCE_ENTITY_HIDDEN_ID)
+                        updated = dict(original)
+                        previous_hidden_by = entity.hidden_by
+                        if msg["hidden"]:
+                            if entity.hidden_by is None:
+                                if not set_source_entity_hidden(hass, entity_id, True):
+                                    continue
+                                updated[CONF_HIDE_SOURCE_ENTITY] = True
+                                updated[CONF_SOURCE_ENTITY_HIDDEN_ID] = entity_id
+                            elif (
+                                owned_id == entity_id
+                                and entity.hidden_by == er.RegistryEntryHider.INTEGRATION
+                            ):
+                                continue
+                            else:
+                                # Never take ownership of an entity hidden elsewhere.
+                                continue
+                        else:
+                            if owned_id != entity_id:
+                                continue
+                            if entity.hidden_by == er.RegistryEntryHider.INTEGRATION:
+                                set_source_entity_hidden(
+                                    hass, entity_id, False,
+                                    previously_hidden_by_sdm=True,
+                                )
+                            updated[CONF_HIDE_SOURCE_ENTITY] = False
+                            updated.pop(CONF_SOURCE_ENTITY_HIDDEN_ID, None)
+                        if updated == original:
+                            continue
+                        applied.append((subentry, original, entity_id, previous_hidden_by))
+                        hass.config_entries.async_update_subentry(
+                            entry, subentry, data=updated
+                        )
+                except Exception:  # noqa: BLE001
+                    for subentry, original, entity_id, previous_hidden_by in reversed(applied):
+                        current = entry.subentries.get(subentry.subentry_id)
+                        if current is not None:
+                            hass.config_entries.async_update_subentry(
+                                entry, current, data=original
+                            )
+                        registry_entity = registry.async_get(entity_id)
+                        if registry_entity is not None and registry_entity.hidden_by != previous_hidden_by:
+                            registry.async_update_entity(
+                                entity_id, hidden_by=previous_hidden_by
+                            )
+                    connection.send_error(
+                        msg["id"], "visibility_save_failed",
+                        "De zichtbaarheid kon niet veilig worden opgeslagen",
+                    )
+                    return
+                hass.bus.async_fire("sdm_config_updated")
+                connection.send_result(
+                    msg["id"],
+                    {
+                        "success": True,
+                        "parent_id": parent_id,
+                        "hidden": msg["hidden"],
+                        "changed": len(applied),
+                    },
+                )
+                return
+        connection.send_error(msg["id"], "not_loaded", "Smart Device Manager is niet geladen")
+        return
+
+    if not msg.get("logical_id") or not msg.get("entity_id"):
+        connection.send_error(msg["id"], "invalid_format", "Geef een logisch apparaat of een fysieke bron op")
+        return
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if entry.state is not ConfigEntryState.LOADED:
+            continue
+        storage = entry.runtime_data.storage
+        async with storage.migration_lock:
+            subentry = entry.subentries.get(msg["logical_id"])
+            if subentry is None or subentry.subentry_type != SUBENTRY_LOGICAL_DEVICE:
+                connection.send_error(msg["id"], "not_found", "Logisch SDM-apparaat niet gevonden")
+                return
+            if subentry.data.get(CONF_SOURCE_PRIMARY) != msg["entity_id"]:
+                connection.send_error(msg["id"], "source_mismatch", "Deze entiteit is niet de hoofdbron van dit SDM-apparaat")
+                return
+            registry = er.async_get(hass)
+            entity = registry.async_get(msg["entity_id"])
+            if entity is None:
+                connection.send_error(msg["id"], "entity_not_found", "De fysieke entiteit bestaat niet meer")
+                return
+            original = dict(subentry.data)
+            updated = dict(original)
+            owned_id = original.get(CONF_SOURCE_ENTITY_HIDDEN_ID)
+            if msg["hidden"]:
+                if owned_id not in (None, msg["entity_id"]):
+                    connection.send_error(msg["id"], "visibility_conflict", "Een andere fysieke bron wordt al door SDM verborgen")
+                    return
+                owned = set_source_entity_hidden(
+                    hass, msg["entity_id"], True,
+                    previously_hidden_by_sdm=owned_id == msg["entity_id"],
+                )
+                if not owned:
+                    connection.send_error(msg["id"], "visibility_owned_elsewhere", "Deze entiteit is al door Home Assistant of een andere integratie verborgen. SDM wijzigt die instelling niet.")
+                    return
+                updated[CONF_HIDE_SOURCE_ENTITY] = True
+                updated[CONF_SOURCE_ENTITY_HIDDEN_ID] = msg["entity_id"]
+            else:
+                if owned_id == msg["entity_id"]:
+                    set_source_entity_hidden(hass, msg["entity_id"], False, previously_hidden_by_sdm=True)
+                updated[CONF_HIDE_SOURCE_ENTITY] = False
+                updated.pop(CONF_SOURCE_ENTITY_HIDDEN_ID, None)
+            try:
+                hass.config_entries.async_update_subentry(entry, subentry, data=updated)
+            except Exception:  # noqa: BLE001
+                if msg["hidden"]:
+                    set_source_entity_hidden(hass, msg["entity_id"], False, previously_hidden_by_sdm=True)
+                elif owned_id == msg["entity_id"]:
+                    set_source_entity_hidden(hass, msg["entity_id"], True)
+                connection.send_error(msg["id"], "visibility_save_failed", "De zichtbaarheid kon niet veilig worden opgeslagen")
+                return
+            hass.bus.async_fire("sdm_config_updated")
+            connection.send_result(msg["id"], {"success": True, "logical_id": msg["logical_id"], "entity_id": msg["entity_id"], "hidden": msg["hidden"]})
+            return
+    connection.send_error(msg["id"], "not_loaded", "Smart Device Manager is niet geladen")

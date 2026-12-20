@@ -18,7 +18,6 @@ from .const import (
     CONF_EVENT_MAP,
     CONF_EVENT_TYPES,
     CONF_LOGICAL_TYPE,
-    CONF_SOURCE_FALLBACK,
     CONF_SOURCE_PRIMARY,
     LOGICAL_TYPES,
     SUBENTRY_LOGICAL_DEVICE,
@@ -48,11 +47,7 @@ async def async_setup_entry(
 
 
 class SDMLogicalButton(EventEntity):
-    """Geeft de acties van één of twee Zigbee-knoppen door onder een vaste naam.
-
-    Anders dan bij schakelaars en sensoren werken hier beide bronnen: een druk
-    op de knop is een losse handeling, geen toestand die kan botsen.
-    """
+    """Geeft acties van exact één fysieke Zigbee-knop door onder een vaste naam."""
 
     _attr_should_poll = False
     _attr_has_entity_name = True
@@ -61,17 +56,11 @@ class SDMLogicalButton(EventEntity):
     def __init__(self, entry: SDMConfigEntry, subentry: ConfigSubentry) -> None:
         data = subentry.data
         self._zigbee = entry.runtime_data.zigbee
-        # Legacy-configuraties kunnen dezelfde fysieke bron tweemaal bevatten.
-        # Abonneer dan slechts één keer om dubbele HA-events te voorkomen.
+        # Legacy source_fallback blijft inert: een logisch apparaat luistert
+        # uitsluitend naar de expliciet ingestelde fysieke hoofdbron.
         self._names: list[str] = []
-        seen_names: set[str] = set()
-        for name in (
-            data.get(CONF_SOURCE_PRIMARY),
-            data.get(CONF_SOURCE_FALLBACK),
-        ):
-            if not isinstance(name, str) or not name or name in seen_names:
-                continue
-            seen_names.add(name)
+        name = data.get(CONF_SOURCE_PRIMARY)
+        if isinstance(name, str) and name:
             try:
                 build_device_topic(self._zigbee.base_topic, name)
             except ValueError:
@@ -79,8 +68,8 @@ class SDMLogicalButton(EventEntity):
                     "Ongeldige Zigbee2MQTT-apparaatnaam voor een logische knop; "
                     "de bron wordt uitgeschakeld"
                 )
-                continue
-            self._names.append(name)
+            else:
+                self._names.append(name)
         self._map, _ = parse_event_map(data.get(CONF_EVENT_MAP))
         raw_event_types = data.get(CONF_EVENT_TYPES, [])
         self._attr_event_types = (
@@ -148,10 +137,8 @@ class SDMLogicalButton(EventEntity):
             device.get("friendly_name")
             for device in self._zigbee.real_devices
         }
-        return any(
-            name in known and self._zigbee.availability.get(name) != "offline"
-            for name in self._names
-        )
+        name = self._names[0]
+        return name in known and self._zigbee.availability.get(name) != "offline"
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -169,6 +156,8 @@ class SDMLogicalButton(EventEntity):
             # Negeer bewaarde berichten en late drukken totdat na een
             # onderbreking een verse bridge/devices-lijst is ontvangen.
             return
+        if not self._names or source != self._names[0]:
+            return
         if self._zigbee.devices_received:
             known_sources = {
                 device.get("friendly_name")
@@ -178,8 +167,6 @@ class SDMLogicalButton(EventEntity):
                 source not in known_sources
                 or self._zigbee.availability.get(source) == "offline"
             ):
-                # Een tweede knopbron kan nog actief zijn terwijl de eerste knop
-                # verdwenen of offline is; valideer elke bron afzonderlijk.
                 return
         try:
             data = json.loads(msg.payload)

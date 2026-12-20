@@ -19,7 +19,6 @@ from ..adapters.zigbee2mqtt.topics import build_device_topic
 from ..const import (
     CONF_EVENT_MAP,
     CONF_LOGICAL_TYPE,
-    CONF_SOURCE_FALLBACK,
     CONF_SOURCE_PRIMARY,
     CONF_SOURCE_SUSPENDED,
     CONF_SOURCE_SIGNATURE,
@@ -267,18 +266,11 @@ def find_replacement_candidates(
     for subentry in entry.subentries.values():
         if subentry.subentry_type != SUBENTRY_LOGICAL_DEVICE or subentry.data.get(CONF_CAPABILITY_REMOVED):
             continue
-        configured.update(
-            value
-            for value in (
-                subentry.data.get(CONF_SOURCE_PRIMARY),
-                # Keep a legacy secondary-button source reserved, but never
-                # treat a normal entity's legacy fallback as an active source.
-                subentry.data.get(CONF_SOURCE_FALLBACK)
-                if subentry.data.get(CONF_LOGICAL_TYPE) == "button"
-                else None,
-            )
-            if value
-        )
+        # Only the configured primary source is active. Legacy fallback
+        # values are inert and must not reserve a physical device.
+        source = subentry.data.get(CONF_SOURCE_PRIMARY)
+        if source:
+            configured.add(source)
 
     proposals: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
@@ -448,23 +440,10 @@ def find_replacement_candidates(
             matching_names = _matching_zigbee_device_names(
                 required_actions, event_mapping, zigbee_action_index
             )
-            for role, key in (
-                ("primary", CONF_SOURCE_PRIMARY),
-                ("fallback", CONF_SOURCE_FALLBACK),
-            ):
+            for role, key in (("primary", CONF_SOURCE_PRIMARY),):
                 source_name = subentry.data.get(key)
                 if not source_name:
                     continue
-                paired_key = (
-                    CONF_SOURCE_FALLBACK
-                    if role == "primary"
-                    else CONF_SOURCE_PRIMARY
-                )
-                paired_name = subentry.data.get(paired_key)
-                paired_device = zigbee_devices_by_name.get(paired_name)
-                paired_ieee = (
-                    paired_device.get("ieee_address") if paired_device else None
-                )
                 source_device = zigbee_devices_by_name.get(source_name)
                 if source_device is not None:
                     if _zigbee_device_ids(
@@ -493,11 +472,6 @@ def find_replacement_candidates(
                     ).intersection(ignored_device_ids):
                         continue
                     if zigbee.availability.get(name) == "offline":
-                        continue
-                    if (
-                        paired_ieee
-                        and device.get("ieee_address") == paired_ieee
-                    ):
                         continue
                     shared = sorted(required_actions)
                     candidates.append({

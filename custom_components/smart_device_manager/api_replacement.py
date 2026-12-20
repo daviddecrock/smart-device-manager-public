@@ -18,6 +18,8 @@ from .websocket_errors import async_send_translated_error
 
 from .const import (
     CONF_CAPABILITY_REMOVED,
+    CONF_EVENT_MAP,
+    CONF_EVENT_TYPES,
     CONF_LOGICAL_DEVICE_ORIGIN_ID,
     CONF_LOGICAL_DEVICE_ORIGIN_SOURCE_ID,
     CONF_LOGICAL_DEVICE_PARENT_ID,
@@ -37,6 +39,7 @@ from .core.replacement_detection import (
     _source_signature,
     find_replacement_candidates,
 )
+from .core.source_visibility import sync_source_entity_visibility
 
 
 def _logical_entity_id_for_subentry(hass: HomeAssistant, entry: Any, subentry: Any) -> str | None:
@@ -279,6 +282,8 @@ _REPLACEMENT_SNAPSHOT_KEYS = (
     CONF_SOURCE_SUSPENDED,
     CONF_SOURCE_SIGNATURE,
     CONF_CAPABILITY_REMOVED,
+    CONF_EVENT_MAP,
+    CONF_EVENT_TYPES,
 )
 
 
@@ -374,12 +379,13 @@ def _apply_subentry_source_updates(
                     if isinstance(signature.get("device"), tuple):
                         signature["device"] = list(signature["device"])
                     updated[CONF_SOURCE_SIGNATURE] = signature
+            sync_source_entity_visibility(hass, original, updated)
+            applied.append((subentry, original, dict(updated)))
             _append_replacement_history(
                 updated, original, subentry, transaction_id,
                 mapping.get("source_role", "primary"),
                 transaction_size, rollback_supported,
             )
-            applied.append((subentry, original))
             hass.config_entries.async_update_subentry(entry, subentry, data=updated)
 
         for item in missing:
@@ -409,20 +415,22 @@ def _apply_subentry_source_updates(
                 updated[CONF_CAPABILITY_REMOVED] = True
             else:
                 raise ValueError("parent_replacement_missing_action_required")
+            sync_source_entity_visibility(hass, original, updated)
+            applied.append((subentry, original, dict(updated)))
             _append_replacement_history(
                 updated, original, subentry, transaction_id, "primary",
                 transaction_size, rollback_supported,
             )
-            applied.append((subentry, original))
             hass.config_entries.async_update_subentry(entry, subentry, data=updated)
     except Exception as err:  # noqa: BLE001
         rollback_failed = False
-        for subentry, original in reversed(applied):
+        for subentry, original, applied_data in reversed(applied):
             current = entry.subentries.get(subentry.subentry_id)
             if current is None:
                 rollback_failed = True
                 continue
             try:
+                sync_source_entity_visibility(hass, applied_data, original)
                 hass.config_entries.async_update_subentry(entry, current, data=original)
             except Exception:  # noqa: BLE001
                 rollback_failed = True
@@ -775,33 +783,53 @@ async def ws_replacement_rollback(
                         "De bronconfiguratie is intussen gewijzigd. Er is niets teruggezet.",
                     )
                     return
-                if subentry.data.get(CONF_LOGICAL_TYPE) == "button":
-                    await async_send_translated_error(
-                        hass, connection, msg["id"], "replacement_rollback_unsupported",
-                        "Herstel van knopacties wordt nog niet ondersteund.",
-                    )
-                    return
                 previous_source = record["before"].get(CONF_SOURCE_PRIMARY)
-                if (
-                    not isinstance(previous_source, str)
-                    or registry.async_get(previous_source) is None
-                ):
-                    await async_send_translated_error(
-                        hass, connection, msg["id"], "replacement_history_invalid",
-                        "De vorige fysieke bron ontbreekt in de herstelgeschiedenis.",
-                    )
-                    return
-                previous_state = hass.states.get(previous_source)
-                if (
-                    previous_state is None
-                    or previous_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
-                ):
-                    await async_send_translated_error(
-                        hass, connection, msg["id"], "replacement_rollback_source_unavailable",
-                        "De vorige fysieke bron bestaat niet meer of is niet beschikbaar. Er is niets gewijzigd.",
-                    )
-                    return
-                affected.append((subentry, record, history))
+                restore_signature = None
+                if subentry.data.get(CONF_LOGICAL_TYPE) == "button":
+                    signature = record["before"].get(CONF_SOURCE_SIGNATURE) or {}
+                    ieee_address = signature.get("zigbee_ieee_address")
+                    adapter = entry.runtime_data.zigbee
+                    if not isinstance(ieee_address, str) or not adapter.inventory_current:
+                        await async_send_translated_error(
+                            hass, connection, msg["id"], "replacement_rollback_source_unavailable",
+                            "De vorige Zigbee-knop kan niet in de actuele inventaris worden bevestigd.",
+                        )
+                        return
+                    device = next((item for item in adapter.real_devices
+                                   if item.get("ieee_address") == ieee_address), None)
+                    if device is None or adapter.availability.get(device.get("friendly_name")) == "offline":
+                        await async_send_translated_error(
+                            hass, connection, msg["id"], "replacement_rollback_source_unavailable",
+                            "De vorige fysieke Zigbee-knop ontbreekt of is offline. Er is niets gewijzigd.",
+                        )
+                        return
+                    previous_source = device.get("friendly_name")
+                    restore_signature = {
+                        "zigbee_ieee_address": ieee_address,
+                        "manufacturer": device.get("vendor"),
+                        "model": device.get("model"),
+                    }
+                else:
+                    if (
+                        not isinstance(previous_source, str)
+                        or registry.async_get(previous_source) is None
+                    ):
+                        await async_send_translated_error(
+                            hass, connection, msg["id"], "replacement_history_invalid",
+                            "De vorige fysieke bron ontbreekt in de herstelgeschiedenis.",
+                        )
+                        return
+                    previous_state = hass.states.get(previous_source)
+                    if (
+                        previous_state is None
+                        or previous_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+                    ):
+                        await async_send_translated_error(
+                            hass, connection, msg["id"], "replacement_rollback_source_unavailable",
+                            "De vorige fysieke bron bestaat niet meer of is niet beschikbaar. Er is niets gewijzigd.",
+                        )
+                        return
+                affected.append((subentry, record, history, previous_source, restore_signature))
 
             if not affected or len(affected) != expected_transaction_size:
                 await async_send_translated_error(
@@ -813,15 +841,20 @@ async def ws_replacement_rollback(
             applied = []
             rollback_completed_at = dt_util.utcnow().isoformat()
             try:
-                for subentry, record, history in affected:
+                for subentry, record, history, previous_source, restore_signature in affected:
                     original = dict(subentry.data)
                     updated = dict(original)
-                    before = record["before"]
+                    before = dict(record["before"])
+                    if subentry.data.get(CONF_LOGICAL_TYPE) == "button":
+                        before[CONF_SOURCE_PRIMARY] = previous_source
+                        before[CONF_SOURCE_SIGNATURE] = restore_signature
                     for key in _REPLACEMENT_SNAPSHOT_KEYS:
                         if key in before:
                             updated[key] = before[key]
                         else:
                             updated.pop(key, None)
+                    sync_source_entity_visibility(hass, original, updated)
+                    applied.append((subentry, original, dict(updated)))
                     updated[CONF_SOURCE_REPLACEMENT_HISTORY] = [
                         {
                             **item,
@@ -833,18 +866,18 @@ async def ws_replacement_rollback(
                         else item
                         for item in history
                     ]
-                    applied.append((subentry, original))
                     hass.config_entries.async_update_subentry(
                         entry, subentry, data=updated
                     )
             except Exception as err:  # noqa: BLE001
                 rollback_failed = False
-                for subentry, original in reversed(applied):
+                for subentry, original, applied_data in reversed(applied):
                     current = entry.subentries.get(subentry.subentry_id)
                     if current is None:
                         rollback_failed = True
                         continue
                     try:
+                        sync_source_entity_visibility(hass, applied_data, original)
                         hass.config_entries.async_update_subentry(
                             entry, current, data=original
                         )

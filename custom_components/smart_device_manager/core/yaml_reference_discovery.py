@@ -134,6 +134,7 @@ def discover_yaml_entity_references(
         "references": [],
         "source_spans": [],
         "device_references": [],
+        "device_trigger_references": [],
         "entity_registry_references": [],
         "dynamic_fields": [],
         "template_fields": [],
@@ -145,6 +146,7 @@ def discover_yaml_entity_references(
     }
     seen_refs: set[tuple[str, str, int, str]] = set()
     seen_device_refs: set[tuple[str, str, int, str]] = set()
+    seen_device_trigger_refs: set[tuple[str, str, int, str]] = set()
     seen_entity_registry_refs: set[tuple[str, str, int, str]] = set()
     seen_dynamic: set[tuple[str, int, str]] = set()
     seen_templates: set[tuple[str, int, str]] = set()
@@ -302,6 +304,7 @@ def discover_yaml_entity_references(
             seen_templates: set[tuple[str, int, str]] = seen_templates,
             seen_dynamic: set[tuple[str, int, str]] = seen_dynamic,
             seen_device_refs: set[tuple[str, str, int, str]] = seen_device_refs,
+            seen_device_trigger_refs: set[tuple[str, str, int, str]] = seen_device_trigger_refs,
             seen_refs: set[tuple[str, str, int, str]] = seen_refs,
         ) -> None:
             nonlocal traversal_visits
@@ -319,6 +322,79 @@ def discover_yaml_entity_references(
                 next_ancestors = ancestors | {node_id}
 
                 if isinstance(node, yaml.nodes.MappingNode):
+                    # Recognize complete Home Assistant device-trigger mappings.
+                    # Every scalar span is retained for one reviewed transaction.
+                    if re.search(r"(?:^|\.)(?:trigger|triggers)\[\d+\]$", location):
+                        mapping_fields: dict[str, yaml.nodes.Node] = {}
+                        duplicate_fields: set[str] = set()
+                        for key_node, value_node in node.value:
+                            if not isinstance(key_node, yaml.nodes.ScalarNode):
+                                continue
+                            key = key_node.value
+                            if not isinstance(key, str):
+                                continue
+                            if key in mapping_fields:
+                                duplicate_fields.add(key)
+                            mapping_fields[key] = value_node
+                        platform_node = mapping_fields.get("trigger")
+                        if not (
+                            isinstance(platform_node, yaml.nodes.ScalarNode)
+                            and platform_node.value == "device"
+                        ):
+                            platform_node = mapping_fields.get("platform")
+                        device_node = mapping_fields.get("device_id")
+                        if (
+                            isinstance(platform_node, yaml.nodes.ScalarNode)
+                            and platform_node.tag == "tag:yaml.org,2002:str"
+                            and platform_node.value == "device"
+                            and isinstance(device_node, yaml.nodes.ScalarNode)
+                            and device_node.tag == "tag:yaml.org,2002:str"
+                        ):
+                            try:
+                                uuid.UUID(device_node.value)
+                            except (ValueError, AttributeError):
+                                pass
+                            else:
+                                field_spans: dict[str, dict[str, Any]] = {}
+                                complete = not duplicate_fields
+                                for field_name in ("device_id", "domain", "type", "subtype"):
+                                    field_node = mapping_fields.get(field_name)
+                                    if (
+                                        not isinstance(field_node, yaml.nodes.ScalarNode)
+                                        or field_node.tag != "tag:yaml.org,2002:str"
+                                        or not field_node.value
+                                        or "{{" in field_node.value
+                                        or "{%" in field_node.value
+                                        or "{#" in field_node.value
+                                    ):
+                                        complete = False
+                                        continue
+                                    field_spans[field_name] = {
+                                        "value": field_node.value,
+                                        "start_index": field_node.start_mark.index,
+                                        "end_index": field_node.end_mark.index,
+                                        "style": field_node.style,
+                                        "tag": field_node.tag,
+                                        "line": field_node.start_mark.line + 1,
+                                    }
+                                trigger_key = (
+                                    device_node.value,
+                                    relative,
+                                    device_node.start_mark.line + 1,
+                                    location,
+                                )
+                                if trigger_key not in seen_device_trigger_refs:
+                                    seen_device_trigger_refs.add(trigger_key)
+                                    result["device_trigger_references"].append({
+                                        "device_id": device_node.value,
+                                        "path": relative,
+                                        "line": device_node.start_mark.line + 1,
+                                        "field": f"{location}.device_id",
+                                        "platform": "device",
+                                        "fields": field_spans,
+                                        "complete": complete and len(field_spans) == 4,
+                                        "kind": "device_trigger_reference",
+                                    })
                     children = []
                     for key_node, value_node in node.value:
                         key = (
@@ -489,6 +565,7 @@ def discover_yaml_entity_references(
         reference_count = len(result["references"])
         span_count = len(result["source_spans"])
         device_reference_count = len(result["device_references"])
+        device_trigger_reference_count = len(result["device_trigger_references"])
         entity_registry_reference_count = len(result["entity_registry_references"])
         dynamic_count = len(result["dynamic_fields"])
         template_count = len(result["template_fields"])
@@ -499,6 +576,7 @@ def discover_yaml_entity_references(
             del result["references"][reference_count:]
             del result["source_spans"][span_count:]
             del result["device_references"][device_reference_count:]
+            del result["device_trigger_references"][device_trigger_reference_count:]
             del result["entity_registry_references"][entity_registry_reference_count:]
             del result["dynamic_fields"][dynamic_count:]
             del result["template_fields"][template_count:]
@@ -509,6 +587,10 @@ def discover_yaml_entity_references(
             seen_device_refs = {
                 (item["device_id"], item["path"], item["line"], item["field"])
                 for item in result["device_references"]
+            }
+            seen_device_trigger_refs = {
+                (item["device_id"], item["path"], item["line"], item["field"])
+                for item in result["device_trigger_references"]
             }
             seen_entity_registry_refs.clear()
             seen_entity_registry_refs.update({
@@ -536,6 +618,9 @@ def discover_yaml_entity_references(
     result["device_references"].sort(
         key=lambda item: (item["device_id"], item["path"], item["line"], item["field"])
     )
+    result["device_trigger_references"].sort(
+        key=lambda item: (item["path"], item["line"], item["field"])
+    )
     result["entity_registry_references"].sort(
         key=lambda item: (
             item["entity_registry_id"], item["path"], item["line"], item["field"]
@@ -551,6 +636,7 @@ def discover_yaml_entity_references(
     result["summary"] = {
         "static_references": len(result["references"]),
         "device_references": len(result["device_references"]),
+        "device_trigger_references": len(result["device_trigger_references"]),
         "entity_registry_references": len(result["entity_registry_references"]),
         "dynamic_fields": len(result["dynamic_fields"]),
         "template_fields": len(result["template_fields"]),

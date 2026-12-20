@@ -5,12 +5,15 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
 RECOVERY_SCHEMA_VERSION = 1
+_LOGGER = logging.getLogger(__name__)
 # Keep explicitly retained recovery backup artifacts for 7 days after a verified rollback.
 # The rollback audit record itself is retained until explicit user deletion.
 RECOVERY_RETENTION_DAYS = 7
@@ -53,7 +56,7 @@ def _is_fully_verified_rollback(verification: Any) -> bool:
             return False
         if any(
             not isinstance(item, dict)
-            or item.get("status") not in {"restored", "skipped"}
+            or item.get("status") not in {"restored", "skipped", "unchanged"}
             for item in components
         ):
             return False
@@ -330,13 +333,27 @@ class RecoveryStorageMixin:
             seen_backups.add(backup_id)
         return seen_backups == set(backup_ids)
 
-    async def _async_persist_change(self, callback: Callable[[], Any]) -> Any:
-        """Voer een wijziging atomair uit ten opzichte van de Store-save."""
+    async def _async_persist_change(
+        self, callback: Callable[[], Any], *, operation: str = "storage_mutation"
+    ) -> Any:
+        """Voer een wijziging atomair uit en meet lock- en opslagwachttijd."""
+        total_started = time.perf_counter()
+        lock_started = total_started
+        _LOGGER.info("SDM storage mutation waiting for lock: %s", operation)
         async with self._lock:
+            lock_acquired = time.perf_counter()
+            _LOGGER.info(
+                "SDM storage mutation lock acquired: %s wait_ms=%.1f",
+                operation, (lock_acquired - lock_started) * 1000,
+            )
             previous = copy.deepcopy(self.data)
             try:
                 result = callback()
-                await self._async_save_and_verify()
+                await self._async_save_and_verify(operation=operation)
+                _LOGGER.info(
+                    "SDM storage mutation completed: %s total_ms=%.1f",
+                    operation, (time.perf_counter() - total_started) * 1000,
+                )
                 return copy.deepcopy(result)
             except BaseException:
                 # CancelledError is a BaseException. Restore the in-memory
@@ -344,6 +361,10 @@ class RecoveryStorageMixin:
                 # later storage writes could persist a change whose caller
                 # believes was cancelled.
                 self.data = previous
+                _LOGGER.exception(
+                    "SDM storage mutation failed: %s total_ms=%.1f",
+                    operation, (time.perf_counter() - total_started) * 1000,
+                )
                 raise
 
     def snapshot_logical_device_migration_state(
@@ -631,7 +652,7 @@ class RecoveryStorageMixin:
             )
             return record
 
-        return await self._async_persist_change(_create)
+        return await self._async_persist_change(_create, operation="recovery_transaction_create")
 
     async def async_create_recovery_backup(
         self,
@@ -681,7 +702,7 @@ class RecoveryStorageMixin:
             # klaar zijn. De workflow markeert backed_up pas expliciet.
             return record
 
-        return await self._async_persist_change(_create)
+        return await self._async_persist_change(_create, operation="recovery_backup_create")
 
     async def async_update_recovery_transaction(
         self, transaction_id: str, **changes: Any
@@ -839,7 +860,7 @@ class RecoveryStorageMixin:
                 )
             return transaction
 
-        return await self._async_persist_change(_update)
+        return await self._async_persist_change(_update, operation="recovery_transaction_update")
 
     async def async_set_preexisting_rollback_choice(
         self, transaction_id: str, restore: bool

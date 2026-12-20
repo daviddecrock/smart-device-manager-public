@@ -5,6 +5,7 @@ so concurrent dashboard requests cannot interleave file replacements.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -346,6 +347,168 @@ def _yaml_rollback_paths_available(
     except MigrationFileError:
         return False
 
+
+def _prepare_preexisting_sdm_reference_snapshots(
+    config_dir: str,
+    references: list[dict[str, Any]],
+    excluded_paths: set[str],
+) -> list[dict[str, Any]]:
+    """Capture unchanged YAML files that contain only pre-existing SDM targets.
+
+    These files need a recovery backup and rollback manifest, but must never be
+    included in the file-write set because their contents are not migrated.
+    """
+    snapshots: list[dict[str, Any]] = []
+    paths = sorted({
+        reference.get("path")
+        for reference in references
+        if isinstance(reference, dict)
+        and isinstance(reference.get("path"), str)
+        and reference.get("path")
+        and reference.get("path") not in excluded_paths
+    })
+    for relative_path in paths:
+        raw, mode = _read_safe_snapshot(config_dir, relative_path)
+        try:
+            original = raw.decode("utf-8")
+            yaml.compose(original, Loader=yaml.SafeLoader)
+        except UnicodeDecodeError as err:
+            raise MigrationFileError("file_not_utf8") from err
+        except (yaml.YAMLError, RecursionError) as err:
+            raise MigrationFileError("preexisting_sdm_reference_scan_failed") from err
+        digest = _sha256(raw)
+        snapshots.append({
+            "path": relative_path,
+            "original_text": original,
+            "migrated_text": original,
+            "original_sha256": digest,
+            "migrated_sha256": digest,
+            "mode": mode,
+            "kind": "yaml_file",
+            "recovery_only": True,
+        })
+    return snapshots
+
+
+def _logical_device_snapshot_item(plan: dict[str, Any]) -> dict[str, Any]:
+    """Build a checksummed, metadata-only recovery artifact for a zero-reference migration."""
+    logical_device_id = plan.get("logical_device_id")
+    capabilities = plan.get("logical_device_capabilities")
+    if (
+        not isinstance(logical_device_id, str)
+        or not logical_device_id
+        or not isinstance(capabilities, list)
+        or not capabilities
+    ):
+        raise MigrationFileError("logical_device_snapshot_missing")
+
+    normalized_capabilities: list[dict[str, Any]] = []
+    source_mappings: set[tuple[str, str]] = set()
+    for capability in capabilities:
+        if not isinstance(capability, dict):
+            raise MigrationFileError("logical_device_snapshot_invalid")
+        capability_id = capability.get("id")
+        logical_entity_id = capability.get("entity_id")
+        if (
+            not isinstance(capability_id, str)
+            or not capability_id
+            or not isinstance(logical_entity_id, str)
+            or "." not in logical_entity_id
+        ):
+            raise MigrationFileError("logical_device_snapshot_invalid")
+        sources = capability.get("sources", [])
+        if not isinstance(sources, list):
+            raise MigrationFileError("logical_device_snapshot_invalid")
+        normalized_sources: list[dict[str, Any]] = []
+        for source in sources:
+            if not isinstance(source, dict):
+                continue
+            source_id = source.get("id")
+            source_kind = source.get("kind")
+            source_role = source.get("role")
+            ignored = source.get("ignored") is True
+            normalized_sources.append({
+                "source_id": source_id if isinstance(source_id, str) else None,
+                "entity_id": source_id
+                if source_kind == "entity" and isinstance(source_id, str) else None,
+                "kind": source_kind if isinstance(source_kind, str) else None,
+                "role": source_role if isinstance(source_role, str) else None,
+                "device_id": source.get("device_id")
+                if isinstance(source.get("device_id"), str) else None,
+                "ignored": ignored,
+            })
+            # Rollback lineage always points from the SDM entity to its
+            # configured primary source. A physical-device-scoped scan may
+            # select a fallback source, but that is not the active source SDM
+            # would restore or compare during current-source rollback.
+            if (
+                source_kind == "entity"
+                and source_role == "primary"
+                and not ignored
+                and isinstance(source_id, str)
+                and "." in source_id
+            ):
+                source_mappings.add((source_id, logical_entity_id))
+        normalized_capabilities.append({
+            "logical_id": capability_id,
+            "name": capability.get("name"),
+            "entity_id": logical_entity_id,
+            "sources": normalized_sources,
+        })
+
+    snapshot = {
+        "schema_version": 1,
+        "logical_device_id": logical_device_id,
+        "logical_device_name": plan.get("logical_device_name"),
+        "physical_device_id": plan.get("physical_device_id"),
+        "capabilities": normalized_capabilities,
+        "preexisting_sdm_dashboard_references": plan.get(
+            "dashboard_preexisting_sdm_references", []
+        ),
+        "preexisting_sdm_device_references": plan.get(
+            "preexisting_sdm_device_references", []
+        ),
+        "source_mappings": [
+            {"original_entity_id": source, "sdm_entity_id": target}
+            for source, target in sorted(source_mappings)
+        ],
+    }
+    snapshot_text = json.dumps(
+        snapshot,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    digest = _sha256(snapshot_text.encode("utf-8"))
+    return {
+        "path": f"@sdm-logical-device:{logical_device_id}",
+        "original_text": snapshot_text,
+        "migrated_text": snapshot_text,
+        "original_sha256": digest,
+        "migrated_sha256": digest,
+        "mode": 0,
+        "kind": "logical_device_snapshot",
+        "logical_device_name": plan.get("logical_device_name"),
+        "source_mappings": [
+            {"original_entity_id": source, "sdm_entity_id": target}
+            for source, target in sorted(source_mappings)
+        ],
+    }
+
+
+def _verify_preexisting_sdm_reference_snapshots(
+    config_dir: str, snapshots: list[dict[str, Any]]
+) -> None:
+    """Revalidate unchanged SDM-reference files after backup and before writes."""
+    for item in snapshots:
+        raw, _mode = _read_safe_snapshot(config_dir, item["path"])
+        if _sha256(raw) != item.get("original_sha256"):
+            raise MigrationFileError(
+                "preexisting_sdm_reference_file_changed_after_backup"
+            )
+
+
 def _yaml_reference_item_id(reference: dict[str, Any]) -> str:
     """Return a stable identity for rollback, including legacy plan items."""
     item_id = reference.get("item_id")
@@ -366,14 +529,40 @@ except ImportError:  # pragma: no cover - older or minimal HA test environment
     LOVELACE_DATA = None
 
 
+async def _async_timed_step(step_name: str, awaitable: Any, **context: Any) -> Any:
+    """Log the start and terminal outcome of one potentially blocking migration step."""
+    started = time.perf_counter()
+    _LOGGER.info("SDM migration step started: %s context=%s", step_name, context or {})
+    try:
+        result = await awaitable
+    except asyncio.CancelledError:
+        _LOGGER.info(
+            "SDM migration step cancelled: %s duration_ms=%.1f",
+            step_name, (time.perf_counter() - started) * 1000,
+        )
+        raise
+    except Exception as err:
+        _LOGGER.warning(
+            "SDM migration step failed: %s duration_ms=%.1f error=%s",
+            step_name, (time.perf_counter() - started) * 1000, type(err).__name__,
+        )
+        raise
+    _LOGGER.info(
+        "SDM migration step completed: %s duration_ms=%.1f",
+        step_name, (time.perf_counter() - started) * 1000,
+    )
+    return result
+
+
 async def _async_reload_automations_if_needed(
     hass: Any, required: bool
 ) -> bool:
     """Reload YAML automations after an automation reference was migrated/restored."""
     if not required:
         return False
-    await hass.services.async_call(
-        "automation", "reload", {}, blocking=True
+    await _async_timed_step(
+        "automation.reload",
+        hass.services.async_call("automation", "reload", {}, blocking=True),
     )
     return True
 
@@ -388,15 +577,31 @@ async def async_apply_yaml_migration(
     group_changes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run one complete YAML/dashboard/group migration under the shared lock."""
-    async with storage.migration_lock:
-        return await _async_apply_yaml_migration_locked(
-            hass,
-            storage,
-            plan,
-            include_dashboards=include_dashboards,
-            dashboard_changes=dashboard_changes,
-            group_changes=group_changes,
-        )
+    lock_started = time.perf_counter()
+    lock_acquired = False
+    _LOGGER.info("SDM migration step started: migration_lock_wait")
+    try:
+        async with storage.migration_lock:
+            lock_acquired = True
+            _LOGGER.info(
+                "SDM migration step completed: migration_lock_wait duration_ms=%.1f",
+                (time.perf_counter() - lock_started) * 1000,
+            )
+            return await _async_apply_yaml_migration_locked(
+                hass,
+                storage,
+                plan,
+                include_dashboards=include_dashboards,
+                dashboard_changes=dashboard_changes,
+                group_changes=group_changes,
+            )
+    except asyncio.CancelledError:
+        if not lock_acquired:
+            _LOGGER.info(
+                "SDM migration step cancelled: migration_lock_wait duration_ms=%.1f",
+                (time.perf_counter() - lock_started) * 1000,
+            )
+        raise
 
 
 async def _async_apply_yaml_migration_locked(
@@ -415,6 +620,7 @@ async def _async_apply_yaml_migration_locked(
     group_changes = group_changes or []
     if dashboard_changes and not include_dashboards:
         raise MigrationFileError("dashboard_transaction_flag_missing")
+    zero_reference_migration = False
     if plan.get("partial_migration") is True:
         # This transaction is isolated to one logical child/source. Aggregate
         # scan blockers may describe other capabilities or references that
@@ -446,21 +652,39 @@ async def _async_apply_yaml_migration_locked(
             or plan.get("writes_performed") != 0
         ):
             raise MigrationFileError("migration_partial_plan_not_safe")
-    elif (
-        plan.get("status") != "ready_for_review"
-        or plan.get("scan_complete") is not True
-        or plan.get("blocked") != 0
-        or plan.get("unresolved_dynamic_references") != 0
-        or plan.get("scan_errors") != 0
-        or (
-            plan.get("ready", 0) < 1
-            and not group_changes
-            and not dashboard_changes
+    else:
+        preexisting_only_migration = (
+            plan.get("status") == "nothing_to_migrate"
+            and plan.get("ready") == 0
+            and plan.get("total") == 0
+            and bool(plan.get("preexisting_sdm_device_references"))
         )
-        or plan.get("writes_performed") != 0
-    ):
-        raise MigrationFileError("migration_plan_not_fully_safe")
-
+        zero_reference_migration = (
+            plan.get("status") == "nothing_to_migrate"
+            and plan.get("ready") == 0
+            and plan.get("total") == 0
+            and bool(plan.get("logical_device_capabilities"))
+        )
+        if (
+            (
+                plan.get("status") != "ready_for_review"
+                and not preexisting_only_migration
+                and not zero_reference_migration
+            )
+            or plan.get("scan_complete") is not True
+            or plan.get("blocked") != 0
+            or plan.get("unresolved_dynamic_references") != 0
+            or plan.get("scan_errors") != 0
+            or (
+                plan.get("ready", 0) < 1
+                and not group_changes
+                and not dashboard_changes
+                and not preexisting_only_migration
+                and not zero_reference_migration
+            )
+            or plan.get("writes_performed") != 0
+        ):
+            raise MigrationFileError("migration_plan_not_fully_safe")
     config_dir = hass.config.config_dir
     yaml_items = plan.get("items", [])
     selected_yaml_ids = set(plan.get("yaml_selected_reference_ids", []))
@@ -468,8 +692,12 @@ async def _async_apply_yaml_migration_locked(
     selected_group_ids = set(plan.get("group_selected_reference_ids", []))
     phase_started = time.perf_counter()
     prepared_yaml = (
-        await async_add_executor_job_and_wait(
-            hass, prepare_yaml_file_changes, config_dir, yaml_items
+        await _async_timed_step(
+            "yaml_prepare_and_revalidate",
+            async_add_executor_job_and_wait(
+                hass, prepare_yaml_file_changes, config_dir, yaml_items
+            ),
+            file_count=len(yaml_items),
         )
         if yaml_items
         else []
@@ -478,6 +706,26 @@ async def _async_apply_yaml_migration_locked(
         (time.perf_counter() - phase_started) * 1000, 1
     )
     prepared = [*prepared_yaml, *dashboard_changes]
+    preexisting_sdm_device_references = [
+        item for item in plan.get("preexisting_sdm_device_references", [])
+        if isinstance(item, dict)
+    ]
+    prepared_paths = {
+        item.get("path") for item in prepared_yaml
+        if isinstance(item.get("path"), str)
+    }
+    recovery_only_yaml = await _async_timed_step(
+        "preexisting_sdm_reference_snapshot",
+        async_add_executor_job_and_wait(
+            hass,
+            _prepare_preexisting_sdm_reference_snapshots,
+            config_dir,
+            preexisting_sdm_device_references,
+            prepared_paths,
+        ),
+        reference_count=len(preexisting_sdm_device_references),
+    ) if preexisting_sdm_device_references else []
+    recovery_yaml = [*prepared_yaml, *recovery_only_yaml]
     group_manifest: list[dict[str, Any]] = []
     for group in group_changes:
         if not isinstance(group, dict) or group.get("status") != "ready":
@@ -508,9 +756,30 @@ async def _async_apply_yaml_migration_locked(
             "kind": "group_config_entry",
             "member_references": group.get("member_references", []),
         })
-    if not prepared and not group_manifest:
+    logical_device_snapshot = (
+        _logical_device_snapshot_item(plan)
+        if zero_reference_migration else None
+    )
+    metadata_only_migration = bool(
+        logical_device_snapshot
+        and not prepared
+        and not group_manifest
+        and not dashboard_changes
+    )
+    snapshot_only_migration = bool(
+        metadata_only_migration and not recovery_only_yaml
+    )
+    if (
+        not prepared
+        and not recovery_only_yaml
+        and not group_manifest
+        and logical_device_snapshot is None
+    ):
         raise MigrationFileError("empty_migration")
-    paths = [item["path"] for item in [*prepared, *group_manifest]]
+    recovery_items = [*prepared, *recovery_only_yaml, *group_manifest]
+    if logical_device_snapshot is not None:
+        recovery_items.append(logical_device_snapshot)
+    paths = [item["path"] for item in recovery_items]
     if len(paths) != len(set(paths)):
         raise MigrationFileError("duplicate_transaction_path")
 
@@ -540,7 +809,80 @@ async def _async_apply_yaml_migration_locked(
                 mappings_set.add(
                     (reference["source_entity_id"], reference["target_entity_id"])
                 )
+    if logical_device_snapshot is not None:
+        for mapping in logical_device_snapshot["source_mappings"]:
+            mappings_set.add((
+                mapping["original_entity_id"],
+                mapping["sdm_entity_id"],
+            ))
     mappings = sorted(mappings_set)
+
+    # Persist exact, typed reference identities separately from entity mappings.
+    # Device-ID and entity-registry-ID references participate in rollback-order
+    # dependencies, but must not be added to "mappings": rollback uses that
+    # collection for entity-ID restoration and source capability comparisons.
+    rollback_reference_keys_set: set[tuple[str, str, str]] = set()
+
+    def _add_rollback_reference(
+        reference_type: Any, source_id: Any, target_id: Any
+    ) -> None:
+        if (
+            isinstance(reference_type, str) and reference_type
+            and isinstance(source_id, str) and source_id
+            and isinstance(target_id, str) and target_id
+        ):
+            rollback_reference_keys_set.add(
+                (reference_type, source_id, target_id)
+            )
+
+    for item in yaml_items:
+        if item.get("status") == "ready":
+            _add_rollback_reference(
+                item.get("reference_type", "entity_id"),
+                item.get("entity_id"),
+                item.get("target_entity_id"),
+            )
+    for dashboard in dashboard_changes:
+        for reference in dashboard.get("references", []):
+            _add_rollback_reference(
+                reference.get("reference_type", "entity_id"),
+                reference.get("entity_id"),
+                reference.get("target_entity_id"),
+            )
+    for group in group_changes:
+        for reference in group.get("member_references", []):
+            if reference.get("selected") is True:
+                _add_rollback_reference(
+                    reference.get("reference_type", "entity_id"),
+                    reference.get("source_entity_id"),
+                    reference.get("target_entity_id"),
+                )
+    for reference in preexisting_sdm_device_references:
+        _add_rollback_reference(
+            "device_id",
+            reference.get("restore_device_id"),
+            reference.get("device_id"),
+        )
+    for mapping in (
+        logical_device_snapshot.get("source_mappings", [])
+        if logical_device_snapshot is not None
+        else []
+    ):
+        _add_rollback_reference(
+            "entity_id",
+            mapping.get("original_entity_id"),
+            mapping.get("sdm_entity_id"),
+        )
+    rollback_reference_keys = [
+        {
+            "reference_type": reference_type,
+            "source_id": source_id,
+            "target_id": target_id,
+        }
+        for reference_type, source_id, target_id
+        in sorted(rollback_reference_keys_set)
+    ]
+
     # Capture the physical source signatures while the migration is applied.
     # A later current-source rollback must compare against this immutable
     # baseline; the original entity may already have been removed by then.
@@ -583,8 +925,25 @@ async def _async_apply_yaml_migration_locked(
         source_id: build_device_capability_snapshot(hass, source_id)
         for source_id in sorted(source_snapshot_ids)
     }
+    if logical_device_snapshot is not None:
+        snapshot = json.loads(logical_device_snapshot["original_text"])
+        snapshot["source_capability_snapshots"] = source_capability_snapshots
+        snapshot_text = json.dumps(
+            snapshot,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        snapshot_digest = _sha256(snapshot_text.encode("utf-8"))
+        logical_device_snapshot.update({
+            "original_text": snapshot_text,
+            "migrated_text": snapshot_text,
+            "original_sha256": snapshot_digest,
+            "migrated_sha256": snapshot_digest,
+        })
     preexisting_sdm_references_by_path: dict[str, list[dict[str, Any]]] = {}
-    for item in prepared_yaml:
+    for item in recovery_yaml:
         references = [
             reference for reference in yaml_items
             if reference.get("path") == item.get("path")
@@ -594,9 +953,11 @@ async def _async_apply_yaml_migration_locked(
         # migration. They are intentionally excluded from yaml_items (and
         # therefore from the migration count), but must still be persisted in
         # the recovery manifest so rollback can ask whether to restore them.
-        for reference in plan.get("preexisting_sdm_device_references", []):
-            if reference.get("path") != item.get("path"):
-                continue
+        planned_preexisting_references = [
+            reference for reference in preexisting_sdm_device_references
+            if reference.get("path") == item.get("path")
+        ]
+        for reference in planned_preexisting_references:
             restore_device_id = reference.get("restore_device_id")
             target_device_id = reference.get("device_id")
             if (
@@ -616,18 +977,22 @@ async def _async_apply_yaml_migration_locked(
         captured = _preexisting_sdm_reference_manifest(
             item["original_text"], references
         )
+        if len(captured) < len(planned_preexisting_references):
+            raise MigrationFileError("preexisting_sdm_reference_manifest_incomplete")
         if captured:
             preexisting_sdm_references_by_path[item["path"]] = captured
     reload_automations = any(
         PurePosixPath(str(item.get("path", ""))).name == "automations.yaml"
         or str(item.get("field", "")).startswith("automation")
-        for item in yaml_items
+        for item in [*yaml_items, *preexisting_sdm_device_references]
     )
 
     phase_timings["manifest_preparation_ms"] = round(
         (time.perf_counter() - phase_started) * 1000, 1
     )
-    transaction = await storage.async_create_recovery_transaction(
+    transaction = await _async_timed_step(
+        "recovery_transaction_create",
+        storage.async_create_recovery_transaction(
         scope=paths,
         include_dashboards=bool(dashboard_changes),
         mappings=[
@@ -642,17 +1007,31 @@ async def _async_apply_yaml_migration_locked(
             "logical_device_name": plan.get("logical_device_name"),
             "physical_device_id": plan.get("physical_device_id"),
             "source_capability_snapshots": source_capability_snapshots,
+            "rollback_reference_keys": rollback_reference_keys,
             "partial_migration": plan.get("partial_migration") is True,
             "partial_origin_parent_id": plan.get("partial_origin_parent_id"),
             "partial_origin_source_id": plan.get("partial_origin_source_id"),
             "partial_child_logical_id": plan.get("partial_child_logical_id"),
             "source_logical_id": plan.get("source_logical_id"),
             "partial_source_entity_id": plan.get("partial_source_entity_id"),
+            "logical_device_snapshot_only": snapshot_only_migration,
+            "logical_device_and_preexisting_reference_snapshots_only": (
+                metadata_only_migration and bool(recovery_only_yaml)
+            ),
+            "logical_device_snapshot_schema_version": (
+                1 if logical_device_snapshot is not None else None
+            ),
             "rollback_scope": "source" if plan.get("partial_migration") is True else "device",
             "dashboard_count": len(dashboard_changes),
             "reload_automations": reload_automations,
             "preexisting_sdm_reference_count": sum(
                 len(value) for value in preexisting_sdm_references_by_path.values()
+            ),
+            "preexisting_sdm_dashboard_reference_count": len(
+                plan.get("dashboard_preexisting_sdm_references", [])
+            ),
+            "preexisting_sdm_dashboard_references": plan.get(
+                "dashboard_preexisting_sdm_references", []
             ),
             "skipped_dynamic_references": [
                 {
@@ -733,14 +1112,18 @@ async def _async_apply_yaml_migration_locked(
                 ]
             ],
         },
+        ),
+        scope_count=len(paths),
     )
     transaction_id = transaction["id"]
     backup_ids: dict[str, str] = {}
     try:
         phase_started = time.perf_counter()
-        for item in [*prepared, *group_manifest]:
+        for item in recovery_items:
             item_kind = item.get("kind", "yaml_file")
-            backup = await storage.async_create_recovery_backup(
+            backup = await _async_timed_step(
+                "recovery_backup_create",
+                storage.async_create_recovery_backup(
                 transaction_id,
                 backup_type=item_kind,
                 payload={
@@ -755,9 +1138,13 @@ async def _async_apply_yaml_migration_locked(
                     f"UI-groep vóór SDM-migratie: {item['config_entry_id']}"
                     if item_kind == "group_config_entry"
                     else (
-                        f"Dashboard vóór SDM-migratie: {item.get('url_path') or 'Overzicht'}"
-                        if item_kind in {"dashboard_storage", "yaml_dashboard"}
-                        else f"YAML vóór SDM-migratie: {item['path']}"
+                        f"SDM-apparaatidentiteit en fysieke bron: {item.get('logical_device_name') or plan.get('logical_device_name')}"
+                        if item_kind == "logical_device_snapshot"
+                        else (
+                            f"Dashboard vóór SDM-migratie: {item.get('url_path') or 'Overzicht'}"
+                            if item_kind in {"dashboard_storage", "yaml_dashboard"}
+                            else f"YAML vóór SDM-migratie: {item['path']}"
+                        )
                     )
                 ),
                 metadata={
@@ -767,7 +1154,11 @@ async def _async_apply_yaml_migration_locked(
                     "kind": item_kind,
                     "url_path": item.get("url_path"),
                     "config_entry_id": item.get("config_entry_id"),
+                    "logical_device_name": item.get("logical_device_name"),
                 },
+                ),
+                path=item["path"],
+                kind=item_kind,
             )
             backup_ids[item["path"]] = backup["id"]
 
@@ -891,16 +1282,22 @@ async def _async_apply_yaml_migration_locked(
                     else {}
                 ),
             }
-            for item in [*prepared, *group_manifest]
+            for item in recovery_items
         ]
         for manifest_item, transaction_item in zip(group_manifest, transaction_items[-len(group_manifest):] if group_manifest else [], strict=True):
             transaction_item["kind"] = "group_config_entry"
             transaction_item["config_entry_id"] = manifest_item["config_entry_id"]
-        await storage.async_update_recovery_transaction(
-            transaction_id, status="backed_up", items=transaction_items
+        await _async_timed_step(
+            "recovery_persist_backed_up",
+            storage.async_update_recovery_transaction(
+                transaction_id, status="backed_up", items=transaction_items
+            ),
         )
-        await storage.async_update_recovery_transaction(
-            transaction_id, status="applying"
+        await _async_timed_step(
+            "recovery_persist_applying",
+            storage.async_update_recovery_transaction(
+                transaction_id, status="applying"
+            ),
         )
 
         phase_started = time.perf_counter()
@@ -911,8 +1308,12 @@ async def _async_apply_yaml_migration_locked(
         # All dashboard files and runtime objects are checked before the first
         # write, so a stale dashboard cannot leave a partial device migration.
         for item in dashboard_changes:
-            path, current, _ = await async_add_executor_job_and_wait(hass, 
-                _read_safe_snapshot_with_path, config_dir, item["path"]
+            path, current, _ = await _async_timed_step(
+                "dashboard_preflight_file_read",
+                async_add_executor_job_and_wait(
+                    hass, _read_safe_snapshot_with_path, config_dir, item["path"]
+                ),
+                path=item["path"],
             )
             if _sha256(current) != item["original_sha256"]:
                 raise MigrationFileError("dashboard_changed_after_preflight")
@@ -937,24 +1338,53 @@ async def _async_apply_yaml_migration_locked(
                     original_config = json.loads(item["original_text"]).get("data", {}).get("config")
                 except (TypeError, ValueError) as err:
                     raise MigrationFileError("dashboard_storage_snapshot_invalid") from err
-                if await dashboard.async_load(False) != original_config:
+                loaded_config = await _async_timed_step(
+                    "dashboard_storage_preflight_load",
+                    dashboard.async_load(False),
+                    dashboard=item.get("url_path"),
+                )
+                if loaded_config != original_config:
                     raise MigrationFileError("dashboard_storage_runtime_changed")
             else:
                 # Force the YAML dashboard cache to match the exact file snapshot
                 # that was just checked, rather than migrating a stale runtime view.
-                await dashboard.async_load(True)
+                await _async_timed_step(
+                    "dashboard_yaml_preflight_load",
+                    dashboard.async_load(True),
+                    dashboard=item.get("url_path"),
+                )
+
+        if recovery_only_yaml:
+            await _async_timed_step(
+                "preexisting_sdm_reference_snapshot_revalidate",
+                async_add_executor_job_and_wait(
+                    hass,
+                    _verify_preexisting_sdm_reference_snapshots,
+                    config_dir,
+                    recovery_only_yaml,
+                ),
+                file_count=len(recovery_only_yaml),
+            )
 
         if prepared:
-            yaml_result = await async_add_executor_job_and_wait(hass, 
-                apply_prepared_yaml_changes, config_dir, prepared
+            yaml_result = await _async_timed_step(
+                "yaml_write",
+                async_add_executor_job_and_wait(
+                    hass, apply_prepared_yaml_changes, config_dir, prepared
+                ),
+                file_count=len(prepared),
             )
             written_files = list(yaml_result["written_files"])
         else:
             written_files = []
 
         for item in dashboard_changes:
-            persisted, _ = await async_add_executor_job_and_wait(hass, 
-                _read_safe_snapshot, config_dir, item["path"]
+            persisted, _ = await _async_timed_step(
+                "dashboard_runtime_file_verification_read",
+                async_add_executor_job_and_wait(
+                    hass, _read_safe_snapshot, config_dir, item["path"]
+                ),
+                path=item["path"],
             )
             if _sha256(persisted) != item["migrated_sha256"]:
                 raise MigrationFileError("dashboard_write_verification_failed")
@@ -965,7 +1395,11 @@ async def _async_apply_yaml_migration_locked(
                 dashboard._json_config = None
                 dashboard._config_updated()
             else:
-                reloaded_config = await dashboard.async_load(True)
+                reloaded_config = await _async_timed_step(
+                    "dashboard_yaml_runtime_reload",
+                    dashboard.async_load(True),
+                    dashboard=item.get("url_path"),
+                )
                 if reloaded_config != item["migrated_config"]:
                     raise MigrationFileError("dashboard_yaml_runtime_verification_failed")
             if item["path"] not in written_files:
@@ -984,41 +1418,57 @@ async def _async_apply_yaml_migration_locked(
             verified_text = json.dumps(dict(group_entry.options), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
             if _sha256(verified_text.encode("utf-8")) != item["migrated_sha256"]:
                 raise MigrationFileError("group_write_verification_failed")
-
-        if group_manifest:
-            await hass.async_block_till_done()
-            for item in group_manifest:
-                group_entry = hass.config_entries.async_get_entry(item["config_entry_id"])
-                if group_entry is None or group_entry.state is not ConfigEntryState.LOADED:
-                    raise MigrationFileError("group_reload_verification_failed")
+            # Reload only the affected config entry. async_block_till_done()
+            # waits for every pending Home Assistant task, including unrelated
+            # integrations, and can therefore hold this migration indefinitely.
+            reloaded = await _async_timed_step(
+                "group_runtime_reload",
+                hass.config_entries.async_reload(group_entry.entry_id),
+                config_entry_id=group_entry.entry_id,
+            )
+            if (
+                not reloaded
+                or group_entry.state is not ConfigEntryState.LOADED
+            ):
+                raise MigrationFileError("group_reload_verification_failed")
 
         automations_reloaded = await _async_reload_automations_if_needed(
             hass, reload_automations
         )
-        await storage.async_update_recovery_transaction(
-            transaction_id,
+        await _async_timed_step(
+            "recovery_persist_verified",
+            storage.async_update_recovery_transaction(
+                transaction_id,
             status="verified",
             verification={
                 "success": True,
                 "verification_scope": (
-                    "yaml_dashboard_group_and_automation_runtime"
-                    if automations_reloaded and group_manifest
+                    "logical_device_identity_snapshot_only"
+                    if snapshot_only_migration
                     else (
-                        "yaml_dashboard_and_automation_runtime"
-                        if automations_reloaded and dashboard_changes
+                        "logical_device_and_preexisting_reference_snapshots_only"
+                        if metadata_only_migration and recovery_only_yaml
                         else (
-                            "yaml_automation_runtime"
-                            if automations_reloaded
+                        "yaml_dashboard_group_and_automation_runtime"
+                        if automations_reloaded and group_manifest
+                        else (
+                            "yaml_dashboard_and_automation_runtime"
+                            if automations_reloaded and dashboard_changes
                             else (
-                                "yaml_dashboard_and_group_configuration"
-                                if group_manifest
+                                "yaml_automation_runtime"
+                                if automations_reloaded
                                 else (
-                                    "yaml_and_dashboard_files_sha256"
-                                    if dashboard_changes
-                                    else "yaml_file_sha256_only"
+                                    "yaml_dashboard_and_group_configuration"
+                                    if group_manifest
+                                    else (
+                                        "yaml_and_dashboard_files_sha256"
+                                        if dashboard_changes
+                                        else "yaml_file_sha256_only"
+                                    )
                                 )
                             )
                         )
+                    )
                     )
                 ),
                 "group_count": len(group_manifest),
@@ -1027,7 +1477,24 @@ async def _async_apply_yaml_migration_locked(
                 "written_files": written_files,
                 "dashboard_count": len(dashboard_changes),
             },
+            ),
         )
+        if metadata_only_migration:
+            await storage.async_add_log_event(
+                event_type="migration",
+                severity="info",
+                title="Apparaat klaar voor SDM",
+                message=(
+                    "De volledige YAML-, dashboard- en UI-groepcontrole is "
+                    "afgerond. Er zijn geen fysieke bronverwijzingen gevonden "
+                    "die nog moesten worden aangepast. Eventuele bestaande "
+                    "SDM-verwijzingen zijn behouden. SDM heeft de logische "
+                    "apparaatidentiteit en fysieke bron in een hersteltransactie "
+                    "vastgelegd. Er zijn geen configuratiebestanden gewijzigd."
+                ),
+                logical_device_name=plan.get("logical_device_name"),
+                reference=transaction_id,
+            )
         phase_timings["apply_runtime_reload_and_verification_ms"] = round(
             (time.perf_counter() - phase_started) * 1000, 1
         )
@@ -1049,10 +1516,13 @@ async def _async_apply_yaml_migration_locked(
         )
         current = storage.get_recovery_transaction(transaction_id)
         if current and current["status"] in {"backed_up", "applying"}:
-            await storage.async_update_recovery_transaction(
-                transaction_id,
-                status="rollback_pending",
-                error={"reason": str(err)},
+            await _async_timed_step(
+                "recovery_persist_rollback_pending",
+                storage.async_update_recovery_transaction(
+                    transaction_id,
+                    status="rollback_pending",
+                    error={"reason": str(err)},
+                ),
             )
             # If the process stops here, rollback_pending survives restart.
             active_rollbacks = _mark_rollback_in_progress(storage, transaction_id)
@@ -1070,10 +1540,13 @@ async def _async_apply_yaml_migration_locked(
             finally:
                 _unmark_rollback_in_progress(active_rollbacks, transaction_id)
         elif current and current["status"] == "preparing":
-            await storage.async_update_recovery_transaction(
-                transaction_id,
-                status="failed",
-                error={"reason": str(err)},
+            await _async_timed_step(
+                "recovery_persist_failed",
+                storage.async_update_recovery_transaction(
+                    transaction_id,
+                    status="failed",
+                    error={"reason": str(err)},
+                ),
             )
         raise
 
@@ -1122,7 +1595,19 @@ def _validated_yaml_recovery_items(transaction: dict[str, Any]) -> list[dict[str
         kind = item.get("kind", "yaml_file")
         url_path = item.get("url_path")
         if (
-            kind not in {"yaml_file", "dashboard_storage", "yaml_dashboard", "group_config_entry"}
+            kind not in {
+                "yaml_file", "dashboard_storage", "yaml_dashboard",
+                "group_config_entry", "logical_device_snapshot",
+            }
+            or (
+                kind == "logical_device_snapshot"
+                and (
+                    not isinstance(path, str)
+                    or not path.startswith("@sdm-logical-device:")
+                    or "rollback_references" in item
+                    or "preexisting_sdm_references" in item
+                )
+            )
             or (
                 kind == "dashboard_storage"
                 and "migrated_config_sha256" in item
@@ -1294,6 +1779,49 @@ def _unmark_rollback_in_progress(
         active[transaction_id] = remaining
     else:
         active.pop(transaction_id, None)
+
+
+async def async_preview_missing_rollback_groups(
+    hass: Any, storage: Any, transaction_id: str
+) -> dict[str, Any]:
+    """List deleted UI groups that cannot be restored by this rollback."""
+    async with storage.migration_lock:
+        transaction = storage.get_recovery_transaction(transaction_id)
+        if transaction is None:
+            raise MigrationFileError("transaction_not_found")
+        items = _validated_yaml_recovery_items(transaction)
+        missing: list[dict[str, str]] = []
+        for item in items:
+            backup = storage.get_recovery_backup(item["backup_id"])
+            if not backup or backup.get("integrity_valid") is not True:
+                raise MigrationFileError("backup_integrity_check_failed")
+            # The transaction manifest is authoritative for component
+            # identity; backup kind/config-entry ID live in its metadata.
+            if item.get("kind") != "group_config_entry":
+                continue
+            group_id = item.get("config_entry_id")
+            group_entry = (
+                hass.config_entries.async_get_entry(group_id)
+                if isinstance(group_id, str) else None
+            )
+            if group_entry is None or group_entry.domain != "group":
+                missing.append({
+                    "component": "group",
+                    "config_entry_id": str(group_id or ""),
+                    "name": str(
+                        backup.get("description")
+                        or (backup.get("metadata") or {}).get("description")
+                        or group_id
+                        or "Onbekende groep"
+                    ),
+                    "reason": "group_runtime_restore_unavailable",
+                    "url": "/config/integrations",
+                })
+        return {
+            "success": True,
+            "missing_components": missing,
+            "can_skip": bool(missing),
+        }
 
 
 async def async_preview_preexisting_rollback_choice(
@@ -1787,6 +2315,7 @@ async def async_rollback_yaml_migration(
     transaction_id: str,
     *,
     revert_added_sdm_references: bool = False,
+    skip_missing_groups: bool = False,
     restore_preexisting_sdm_references: bool = False,
     keep_recovery_files: bool = True,
     keep_current_source: bool = False,
@@ -1883,7 +2412,7 @@ async def async_rollback_yaml_migration(
                 persisted_keep_choice = current_metadata.get("keep_recovery_files")
                 requested_keep_choice = (
                     True
-                    if persisted_keep_choice is True
+                    if persisted_keep_choice is True or skip_missing_groups
                     else keep_recovery_files
                 )
                 await storage.async_set_recovery_artifact_retention_choice(
@@ -1917,6 +2446,7 @@ async def async_rollback_yaml_migration(
                     restore_preexisting_sdm_references=restore_preexisting_sdm_references,
                     keep_current_source=keep_current_source,
                     current_source_inventory=current_source_inventory,
+                    skip_missing_groups=skip_missing_groups,
                 )
             if (
                 result.get("status") == "rolled_back"
@@ -2043,6 +2573,15 @@ def _rollback_component_results(
     for backup in backups:
         path = str(backup.get("path", ""))
         kind = backup.get("kind", "yaml_file")
+        if kind == "logical_device_snapshot":
+            components.append({
+                "component": "logical_device_snapshot",
+                "path": "SDM-apparaatidentiteit",
+                "status": "unchanged",
+                "raw_status": "no_configuration_changes",
+                "reason": None,
+            })
+            continue
         if kind == "group_config_entry":
             label = f"group:{backup.get('config_entry_id') or '<unknown>'}"
             record = group_results.get(label)
@@ -2098,6 +2637,7 @@ async def _async_rollback_yaml_migration_locked(
     revert_added_sdm_references: bool = False,
     restore_preexisting_sdm_references: bool = False,
     keep_current_source: bool = False,
+    skip_missing_groups: bool = False,
     current_source_inventory: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Restore one transaction after validating every backup and current file."""
@@ -2274,6 +2814,51 @@ async def _async_rollback_yaml_migration_locked(
             payload = backup.get("payload")
             if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
                 raise MigrationFileError("backup_payload_invalid")
+            if item.get("kind") == "logical_device_snapshot":
+                snapshot_text = payload["text"]
+                if (
+                    _sha256(snapshot_text.encode("utf-8")) != item["original_sha256"]
+                    or item["original_sha256"] != item["migrated_sha256"]
+                ):
+                    raise MigrationFileError("backup_checksum_mismatch")
+                try:
+                    snapshot = json.loads(snapshot_text)
+                except (TypeError, ValueError) as err:
+                    raise MigrationFileError("logical_device_snapshot_invalid") from err
+                snapshot_metadata = (
+                    transaction.get("metadata")
+                    if isinstance(transaction.get("metadata"), dict) else {}
+                )
+                snapshot_mappings = snapshot.get("source_mappings") if isinstance(snapshot, dict) else None
+                source_snapshots = snapshot.get("source_capability_snapshots") if isinstance(snapshot, dict) else None
+                transaction_mappings = {
+                    (mapping.get("original_entity_id"), mapping.get("sdm_entity_id"))
+                    for mapping in transaction.get("mappings", [])
+                    if isinstance(mapping, dict)
+                    and isinstance(mapping.get("original_entity_id"), str)
+                    and isinstance(mapping.get("sdm_entity_id"), str)
+                }
+                if (
+                    not isinstance(snapshot, dict)
+                    or snapshot.get("schema_version") != 1
+                    or snapshot.get("logical_device_id") != snapshot_metadata.get("logical_device_id")
+                    or not isinstance(snapshot.get("capabilities"), list)
+                    or not snapshot["capabilities"]
+                    or not isinstance(snapshot_mappings, list)
+                    or not isinstance(source_snapshots, dict)
+                    or any(
+                        not isinstance(mapping, dict)
+                        or not isinstance(mapping.get("original_entity_id"), str)
+                        or not isinstance(mapping.get("sdm_entity_id"), str)
+                        or (
+                            mapping["original_entity_id"],
+                            mapping["sdm_entity_id"],
+                        ) not in transaction_mappings
+                        or mapping["original_entity_id"] not in source_snapshots
+                        for mapping in snapshot_mappings
+                    )
+                ):
+                    raise MigrationFileError("logical_device_snapshot_invalid")
             backups.append(
                 {
                     "path": item["path"],
@@ -2326,7 +2911,9 @@ async def _async_rollback_yaml_migration_locked(
         ]
         file_backups = [
             backup for backup in backups
-            if backup.get("kind") != "group_config_entry"
+            if backup.get("kind") in {
+                "yaml_file", "dashboard_storage", "yaml_dashboard"
+            }
         ]
         previous_rollback = transaction.get("rollback_verification")
         selected_rollback_mode = (
@@ -2367,6 +2954,7 @@ async def _async_rollback_yaml_migration_locked(
             ]
         ] = []
         group_failures: list[dict[str, str]] = []
+        skipped_missing_groups: list[dict[str, str]] = []
         for backup in group_backups:
             group_id = backup.get("config_entry_id")
             group_label = f"group:{group_id}" if isinstance(group_id, str) else "group:<unknown>"
@@ -2377,6 +2965,14 @@ async def _async_rollback_yaml_migration_locked(
                     else None
                 )
                 if group_entry is None or group_entry.domain != "group":
+                    if skip_missing_groups:
+                        skipped_missing_groups.append({
+                            "path": group_label,
+                            "status": "skipped",
+                            "reason": "group_runtime_restore_unavailable",
+                            "config_entry_id": str(group_id or ""),
+                        })
+                        continue
                     raise MigrationFileError("group_runtime_restore_unavailable")
 
                 if keep_current_source:
@@ -2524,7 +3120,7 @@ async def _async_rollback_yaml_migration_locked(
         # A group-only rollback has no independent file component to restore.
         # Preserve the established fail-closed exception contract when every
         # group failed preflight; mixed transactions can still restore files.
-        if group_failures and not file_backups and not runtime_groups:
+        if group_failures and not file_backups and not runtime_groups and not skipped_missing_groups:
             result["group_results"] = [
                 {**failure, "status": "failed"} for failure in group_failures
             ]
@@ -2552,7 +3148,23 @@ async def _async_rollback_yaml_migration_locked(
         # failed, and keep the transaction retryable.
         runtime_dashboards: list[tuple[dict[str, Any], Any]] = []
         unavailable_dashboard_results: list[dict[str, str]] = []
+        persisted_missing_dashboard_paths = {
+            item.get("path")
+            for item in previous_file_results
+            if isinstance(item, dict)
+            and item.get("status") == "skipped"
+            and item.get("reason")
+            == "dashboard_storage_file_missing_manual_backup_required"
+            and isinstance(item.get("path"), str)
+        }
         for backup in dashboard_backups:
+            if backup["path"] in persisted_missing_dashboard_paths:
+                result["file_results"].append({
+                    "path": str(backup["path"]),
+                    "status": "skipped",
+                    "reason": "dashboard_storage_file_missing_manual_backup_required",
+                })
+                continue
             expected_mode = (
                 "storage" if backup["kind"] == "dashboard_storage" else "yaml"
             )
@@ -2563,6 +3175,17 @@ async def _async_rollback_yaml_migration_locked(
                 else None
             )
             reason: str | None = None
+            if expected_mode == "storage":
+                try:
+                    await async_add_executor_job_and_wait(
+                        hass, _safe_file_path, hass.config.config_dir, backup["path"]
+                    )
+                except MigrationFileError as err:
+                    if str(err) == "file_unavailable":
+                        # Let the file restore routine persist an intentional,
+                        # non-retryable skip. Do not attempt runtime sync for a
+                        # dashboard whose storage file no longer exists.
+                        continue
             if dashboard is None or getattr(dashboard, "mode", None) != expected_mode:
                 reason = "dashboard_runtime_restore_unavailable"
             else:
@@ -2608,6 +3231,7 @@ async def _async_rollback_yaml_migration_locked(
         restorable_file_backups = [
             backup for backup in file_backups
             if backup["path"] not in unavailable_dashboard_paths
+            and backup["path"] not in persisted_missing_dashboard_paths
         ]
 
         # Older transactions did not persist migrated YAML text. Reconstruct it
@@ -2764,7 +3388,11 @@ async def _async_rollback_yaml_migration_locked(
             result["file_results"].extend(
                 {
                     "path": item["path"],
-                    "status": "failed",
+                    # The file was deliberately left untouched because SDM
+                    # could not prove that the matching Lovelace runtime was
+                    # safe to synchronize. This is a runtime preflight failure,
+                    # not a failed physical-file restore.
+                    "status": "not_run",
                     "reason": item["reason"],
                 }
                 for item in unavailable_dashboard_results
@@ -2779,34 +3407,42 @@ async def _async_rollback_yaml_migration_locked(
             ]
             await _persist_rollback_progress("dashboard_preflight")
 
-        # Restore and journal each file independently. A process interruption
-        # after one file can no longer hide which earlier files were verified.
+        # Treat each file write and its durable journal update as one
+        # cancellation-shielded unit. HA may cancel integration tasks during
+        # final process shutdown; do not let cancellation land between an
+        # atomic .storage/YAML restore and recording its verified outcome.
         for backup in restorable_file_backups:
-            single_result = await async_add_executor_job_and_wait(
-                hass,
-                restore_yaml_backups,
-                hass.config.config_dir,
-                [backup],
-                revert_added_sdm_references,
-                rollback_mappings if isinstance(rollback_mappings, list) else [],
-                [*previous_file_results, *result["file_results"]],
-                restore_preexisting_sdm_references,
-                keep_current_source,
-                current_source_inventory or {},
-                metadata.get("source_capability_snapshots", {}),
-                manual_source_mappings,
-            )
-            for key in (
-                "restored_files",
-                "already_original",
-                "already_restored",
-                "merged_files",
-                "failed_files",
-                "file_results",
-            ):
-                result[key].extend(single_result.get(key, []))
-            await _persist_rollback_progress("files")
+            async def _restore_and_journal_file(
+                current_backup: dict[str, Any] = backup,
+            ) -> None:
+                single_result = await async_add_executor_job_and_wait(
+                    hass,
+                    restore_yaml_backups,
+                    hass.config.config_dir,
+                    [current_backup],
+                    revert_added_sdm_references,
+                    rollback_mappings if isinstance(rollback_mappings, list) else [],
+                    [*previous_file_results, *result["file_results"]],
+                    restore_preexisting_sdm_references,
+                    keep_current_source,
+                    current_source_inventory or {},
+                    metadata.get("source_capability_snapshots", {}),
+                    manual_source_mappings,
+                )
+                for key in (
+                    "restored_files",
+                    "already_original",
+                    "already_restored",
+                    "merged_files",
+                    "failed_files",
+                    "file_results",
+                ):
+                    result[key].extend(single_result.get(key, []))
+                await _persist_rollback_progress("files")
 
+            await async_wait_for_completion(_restore_and_journal_file())
+
+        result["group_results"].extend(skipped_missing_groups)
         for failure in group_failures:
             result["group_results"].append({**failure, "status": "failed"})
             result["failed_files"].append(failure)
@@ -2830,73 +3466,88 @@ async def _async_rollback_yaml_migration_locked(
             expected_current_hash,
             group_manual_items,
         ) in runtime_groups:
-            group_label = f"group:{group_entry.entry_id}"
-            try:
-                current_text = json.dumps(
-                    dict(group_entry.options), sort_keys=True,
-                    separators=(",", ":"), ensure_ascii=False,
-                )
-                if _sha256(current_text.encode("utf-8")) != expected_current_hash:
-                    raise MigrationFileError("group_changed_during_rollback")
-                target_text = json.dumps(
-                    merged_options, sort_keys=True,
-                    separators=(",", ":"), ensure_ascii=False,
-                )
-                if current_text != target_text:
-                    hass.config_entries.async_update_entry(
-                        group_entry, options=merged_options
+            async def _restore_and_journal_group(
+                current_entry: Any = group_entry,
+                current_options: dict[str, Any] = merged_options,
+                expected_hash: str = expected_current_hash,
+                manual_items: list[dict[str, Any]] = group_manual_items,
+            ) -> None:
+                nonlocal groups_restored
+                group_label = f"group:{current_entry.entry_id}"
+                try:
+                    current_text = json.dumps(
+                        dict(current_entry.options), sort_keys=True,
+                        separators=(",", ":"), ensure_ascii=False,
                     )
-                verified_text = json.dumps(
-                    dict(group_entry.options), sort_keys=True,
-                    separators=(",", ":"), ensure_ascii=False,
-                )
-                if verified_text != target_text:
-                    raise MigrationFileError("group_rollback_verification_failed")
+                    if _sha256(current_text.encode("utf-8")) != expected_hash:
+                        raise MigrationFileError("group_changed_during_rollback")
+                    target_text = json.dumps(
+                        current_options, sort_keys=True,
+                        separators=(",", ":"), ensure_ascii=False,
+                    )
+                    if current_text != target_text:
+                        hass.config_entries.async_update_entry(
+                            current_entry, options=current_options
+                        )
+                    verified_text = json.dumps(
+                        dict(current_entry.options), sort_keys=True,
+                        separators=(",", ":"), ensure_ascii=False,
+                    )
+                    if verified_text != target_text:
+                        raise MigrationFileError("group_rollback_verification_failed")
 
-                # Wait and verify this group before touching the next one. Its
-                # completed state is journaled immediately after verification.
-                await hass.async_block_till_done()
-                if group_entry.state is not ConfigEntryState.LOADED:
-                    raise MigrationFileError(
-                        "group_reload_rollback_verification_failed"
+                    # Keep the options update, scoped reload, verification and
+                    # journal write together if HA cancels tasks during shutdown.
+                    reloaded = await _async_timed_step(
+                        "group_runtime_rollback_reload",
+                        hass.config_entries.async_reload(current_entry.entry_id),
+                        config_entry_id=current_entry.entry_id,
                     )
-                result["group_results"].append({
-                    "path": group_label,
-                    "status": "partial" if group_manual_items else "restored",
-                    **(
-                        {
+                    if (
+                        not reloaded
+                        or current_entry.state is not ConfigEntryState.LOADED
+                    ):
+                        raise MigrationFileError(
+                            "group_reload_rollback_verification_failed"
+                        )
+                    result["group_results"].append({
+                        "path": group_label,
+                        "status": "partial" if manual_items else "restored",
+                        **(
+                            {
+                                "reason": "rollback_manual_review_required",
+                                "reference_results": manual_items,
+                            }
+                            if manual_items else {}
+                        ),
+                    })
+                    if manual_items:
+                        result["failed_files"].append({
+                            "path": group_label,
                             "reason": "rollback_manual_review_required",
-                            "reference_results": group_manual_items,
-                        }
-                        if group_manual_items else {}
-                    ),
-                })
-                if group_manual_items:
+                            "details": {"manual_review_items": manual_items},
+                        })
+                    groups_restored += 1
+                    result["groups_restored"] = groups_restored
+                    await _persist_rollback_progress("groups")
+                except MigrationFileError as err:
+                    # A concurrent edit after preflight is a transaction race,
+                    # not an ordinary independent component failure.
+                    if str(err) == "group_changed_during_rollback":
+                        raise
+                    reason = str(err)
+                    result["group_results"].append({
+                        "path": group_label,
+                        "status": "failed",
+                        "reason": reason,
+                    })
                     result["failed_files"].append({
                         "path": group_label,
-                        "reason": "rollback_manual_review_required",
-                        "details": {"manual_review_items": group_manual_items},
+                        "reason": reason,
                     })
-                groups_restored += 1
-                result["groups_restored"] = groups_restored
-                await _persist_rollback_progress("groups")
-            except MigrationFileError as err:
-                # A concurrent edit after preflight is a transaction race, not
-                # an ordinary independent component failure. Abort rather than
-                # returning a stale partial result that could invite unsafe retry.
-                if str(err) == "group_changed_during_rollback":
-                    raise
-                reason = str(err)
-                result["group_results"].append({
-                    "path": group_label,
-                    "status": "failed",
-                    "reason": reason,
-                })
-                result["failed_files"].append({
-                    "path": group_label,
-                    "reason": reason,
-                })
-                await _persist_rollback_progress("groups")
+                    await _persist_rollback_progress("groups")
+
+            await async_wait_for_completion(_restore_and_journal_group())
 
         result["groups_restored"] = groups_restored
 
@@ -2914,43 +3565,56 @@ async def _async_rollback_yaml_migration_locked(
         runtime_restored = 0
         runtime_restore_failures: list[dict[str, str]] = []
         for backup, dashboard in runtime_dashboards:
-            try:
-                if backup["kind"] == "dashboard_storage":
-                    restored_raw, _ = await async_add_executor_job_and_wait(
-                        hass, _read_safe_snapshot, hass.config.config_dir, backup["path"]
-                    )
-                    envelope = json.loads(restored_raw.decode("utf-8"))
-                    restored_config = envelope.get("data", {}).get("config")
-                    _invalidate_dashboard_store_cache(dashboard._store)
-                    dashboard._data = {"config": restored_config}
-                    dashboard._json_config = None
-                    dashboard._config_updated()
-                    if await dashboard.async_load(False) != restored_config:
-                        raise MigrationFileError(
-                            "dashboard_storage_runtime_restore_failed"
+            async def _restore_and_journal_dashboard_runtime(
+                current_backup: dict[str, Any] = backup,
+                current_dashboard: Any = dashboard,
+            ) -> None:
+                nonlocal runtime_restored
+                try:
+                    if current_backup["kind"] == "dashboard_storage":
+                        restored_raw, _ = await async_add_executor_job_and_wait(
+                            hass,
+                            _read_safe_snapshot,
+                            hass.config.config_dir,
+                            current_backup["path"],
                         )
-                else:
-                    await dashboard.async_load(True)
-                runtime_restored += 1
-                result.setdefault("dashboard_runtime_results", []).append({
-                    "path": str(backup["path"]),
-                    "status": "restored",
-                })
-            except Exception as err:
-                failure = {
-                    "path": str(backup["path"]),
-                    "reason": (
-                        str(err)                        if isinstance(err, MigrationFileError)
-                        else "dashboard_runtime_restore_failed"
-                    ),
-                }
-                runtime_restore_failures.append(failure)
-                result.setdefault("dashboard_runtime_results", []).append({
-                    **failure,
-                    "status": "failed",
-                })
-            result["dashboard_runtime_restored"] = runtime_restored
-            await _persist_rollback_progress("dashboard_runtime")
+                        envelope = json.loads(restored_raw.decode("utf-8"))
+                        restored_config = envelope.get("data", {}).get("config")
+                        _invalidate_dashboard_store_cache(current_dashboard._store)
+                        current_dashboard._data = {"config": restored_config}
+                        current_dashboard._json_config = None
+                        current_dashboard._config_updated()
+                        if await current_dashboard.async_load(False) != restored_config:
+                            raise MigrationFileError(
+                                "dashboard_storage_runtime_restore_failed"
+                            )
+                    else:
+                        await current_dashboard.async_load(True)
+                    runtime_restored += 1
+                    result.setdefault("dashboard_runtime_results", []).append({
+                        "path": str(current_backup["path"]),
+                        "status": "restored",
+                    })
+                except Exception as err:
+                    failure = {
+                        "path": str(current_backup["path"]),
+                        "reason": (
+                            str(err)
+                            if isinstance(err, MigrationFileError)
+                            else "dashboard_runtime_restore_failed"
+                        ),
+                    }
+                    runtime_restore_failures.append(failure)
+                    result.setdefault("dashboard_runtime_results", []).append({
+                        **failure,
+                        "status": "failed",
+                    })
+                result["dashboard_runtime_restored"] = runtime_restored
+                await _persist_rollback_progress("dashboard_runtime")
+
+            await async_wait_for_completion(
+                _restore_and_journal_dashboard_runtime()
+            )
 
         result["dashboard_runtime_restored"] = runtime_restored
         if runtime_restore_failures:
@@ -3014,13 +3678,16 @@ async def _async_rollback_yaml_migration_locked(
         # succeeds, clear that progress marker before the terminal status is
         # persisted; otherwise a successful rollback remains misclassified.
         result["partial"] = bool(
-            not result["success"]
-            and (
-                result.get("restored_files")
-                or result.get("already_original")
-                or result.get("already_restored")
-                or result.get("groups_restored")
-                or result.get("dashboard_runtime_restored")
+            skipped_missing_groups
+            or (
+                not result["success"]
+                and (
+                    result.get("restored_files")
+                    or result.get("already_original")
+                    or result.get("already_restored")
+                    or result.get("groups_restored")
+                    or result.get("dashboard_runtime_restored")
+                )
             )
         )
         result["component_results"] = _rollback_component_results(
@@ -3071,9 +3738,13 @@ async def _async_rollback_yaml_migration_locked(
             )
         if isinstance(err, MigrationFileError) and err.details:
             rollback_verification["conflict"] = err.details
-        await storage.async_update_recovery_transaction(
-            transaction_id,
-            error=error_record,
-            rollback_verification=rollback_verification,
+        # Persist interruption state even when HA sends repeated shutdown
+        # cancellations; otherwise an unrecorded component may look complete.
+        await async_wait_for_completion(
+            storage.async_update_recovery_transaction(
+                transaction_id,
+                error=error_record,
+                rollback_verification=rollback_verification,
+            )
         )
         raise

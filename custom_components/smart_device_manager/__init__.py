@@ -12,11 +12,18 @@ from homeassistant.helpers.typing import ConfigType
 
 from .adapters.zigbee2mqtt import Zigbee2MqttAdapter
 from .api import async_register_api
-from .const import CONF_BASE_TOPIC, DEFAULT_BASE_TOPIC, DOMAIN
+from .const import (
+    CONF_BASE_TOPIC,
+    CONF_SOURCE_ENTITY_HIDDEN_ID,
+    DEFAULT_BASE_TOPIC,
+    DOMAIN,
+    SUBENTRY_LOGICAL_DEVICE,
+)
 from .coordinator import SDMConfigEntry, SDMCoordinator, SDMRuntimeData
 from .core.storage import SDMStorage
 from .core.async_utils import async_add_executor_job_and_wait
 from .core.migration_files import cleanup_stale_migration_temps
+from .core.source_visibility import set_source_entity_hidden
 from .core.startup import (
     async_initialize_startup_window,
     async_reconcile_recovery_once,
@@ -96,7 +103,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: SDMConfigEntry) -> bool:
         coordinator=coordinator, storage=storage, zigbee=zigbee
     )
 
-    # Herlaad automatisch wanneer de opties (basistopic) wijzigen.
+    # Keep track of SDM-owned hidden source entities so deleting a logical
+    # subentry can restore its physical entity before the entry reloads.
+    hass.data.setdefault(DOMAIN, {})["source_visibility_owned"] = (
+        _owned_hidden_source_ids(entry)
+    )
+    # Herlaad automatisch wanneer opties of subentries wijzigen.
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -110,7 +122,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: SDMConfigEntry) -> bool:
     return True
 
 
+def _owned_hidden_source_ids(entry: SDMConfigEntry) -> set[str]:
+    """Return source entities that SDM explicitly hid for this entry."""
+    return {
+        source_id
+        for subentry in entry.subentries.values()
+        if subentry.subentry_type == SUBENTRY_LOGICAL_DEVICE
+        for source_id in (subentry.data.get(CONF_SOURCE_ENTITY_HIDDEN_ID),)
+        if isinstance(source_id, str) and source_id
+    }
+
+
 async def _async_options_updated(hass: HomeAssistant, entry: SDMConfigEntry) -> None:
+    store = hass.data.setdefault(DOMAIN, {})
+    previous = store.get("source_visibility_owned", set())
+    current = _owned_hidden_source_ids(entry)
+    for entity_id in previous - current:
+        set_source_entity_hidden(
+            hass, entity_id, False, previously_hidden_by_sdm=True
+        )
+    store["source_visibility_owned"] = current
     await hass.config_entries.async_reload(entry.entry_id)
 
 
@@ -128,5 +159,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: SDMConfigEntry) -> bool
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: SDMConfigEntry) -> None:
-    """Verwijder het paneel wanneer de SDM-configuratie definitief wordt verwijderd."""
+    """Restore physical entities hidden by SDM when the integration is removed."""
+    store = hass.data.setdefault(DOMAIN, {})
+    owned = _owned_hidden_source_ids(entry) | store.get(
+        "source_visibility_owned", set()
+    )
+    for entity_id in owned:
+        set_source_entity_hidden(
+            hass, entity_id, False, previously_hidden_by_sdm=True
+        )
+    store["source_visibility_owned"] = set()
     async_unregister_panel(hass)

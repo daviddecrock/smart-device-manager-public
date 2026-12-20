@@ -10,6 +10,7 @@ from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.smart_device_manager.const import DOMAIN
 from custom_components.smart_device_manager.event import SDMLogicalButton
+from custom_components.smart_device_manager.adapters.zigbee2mqtt.parser import parse_devices
 
 ADAPTER = "custom_components.smart_device_manager.adapters.zigbee2mqtt.mqtt"
 
@@ -93,21 +94,21 @@ async def _create_button(hass, entry, event_map=None, fallback=None):
     data = {"source_primary": "Knop gang test"}
     if event_map:
         data["event_map"] = event_map
-    if fallback:
-        data["source_fallback"] = fallback
     return await hass.config_entries.subentries.async_configure(result["flow_id"], data)
 
 
 async def test_button_events_and_mapping(hass: HomeAssistant) -> None:
     entry, callbacks, patches = await _setup_with_fake_mqtt(hass)
     try:
-        result = await _create_button(hass, entry, event_map="single=druk", fallback="Knop reserve")
+        result = await _create_button(hass, entry, event_map="single=druk")
         assert result["type"] == "create_entry", result
         await hass.async_block_till_done()
 
         state = hass.states.get("event.sdm_knop_gang")
         assert state is not None, [s.entity_id for s in hass.states.async_all("event")]
-        assert state.attributes["event_types"] == ["druk", "double", "hold", "toggle", "long"]
+        assert state.attributes["event_types"] == ["druk", "double", "hold"]
+        subentry = next(iter(entry.subentries.values()))
+        assert subentry.data["source_signature"]["zigbee_ieee_address"] == "0x01"
 
         topic = "zigbee2mqtt/Knop gang test"
         assert callbacks[topic], list(callbacks)
@@ -132,12 +133,8 @@ async def test_button_events_and_mapping(hass: HomeAssistant) -> None:
         await hass.async_block_till_done()
         assert hass.states.get("event.sdm_knop_gang").state == before
 
-        # reserveknop werkt ook
-        topic2 = "zigbee2mqtt/Knop reserve"
-        callbacks[topic2][0](_msg(topic2, '{"action":"toggle"}'))
-        await hass.async_block_till_done()
-        state = hass.states.get("event.sdm_knop_gang")
-        assert state.attributes["event_type"] == "toggle" and state.attributes["bron"] == "Knop reserve"
+        # Een tweede fysieke knop wordt niet als automatische reservebron gebruikt.
+        assert "zigbee2mqtt/Knop reserve" not in callbacks
     finally:
         for p in patches:
             p.stop()
@@ -152,10 +149,6 @@ async def test_button_validation(hass: HomeAssistant) -> None:
             result["flow_id"], {"source_primary": "Knop gang test", "event_map": "triple=x"}
         )
         assert result["errors"] == {"event_map": "unknown_action"}
-        result = await hass.config_entries.subentries.async_configure(
-            result["flow_id"], {"source_primary": "Knop gang test", "source_fallback": "Knop gang test"}
-        )
-        assert result["errors"] == {"source_fallback": "same_source"}
     finally:
         for p in patches:
             p.stop()
@@ -186,10 +179,15 @@ async def test_button_reconfigure_keeps_entity(hass: HomeAssistant) -> None:
 
         state = hass.states.get("event.sdm_knop_gang")
         assert state is not None
-        assert state.attributes["event_types"] == ["single", "long"]
+        assert state.attributes["event_types"] == ["single", "double", "hold"]
 
         topic = "zigbee2mqtt/Knop reserve"
         callbacks[topic][0](_msg(topic, '{"action":"toggle"}'))
+        await hass.async_block_till_done()
+        assert hass.states.get("event.sdm_knop_gang").attributes["event_type"] == "single"
+
+        # Een nieuwe fysieke actie wordt niet automatisch een nieuwe SDM-functie.
+        callbacks[topic][0](_msg(topic, '{"action":"long"}'))
         await hass.async_block_till_done()
         assert hass.states.get("event.sdm_knop_gang").attributes["event_type"] == "single"
     finally:
@@ -333,88 +331,48 @@ async def test_button_removed_during_subscription_setup_cleans_up_late_subscript
             p.stop()
 
 
-async def test_logical_button_available_when_any_source_is_not_offline(hass):
+async def test_logical_button_availability_follows_only_primary_source(hass):
     entry, callbacks, patches = await _setup_with_fake_mqtt(hass)
     try:
-        result = await _create_button(hass, entry, fallback="Knop reserve")
+        result = await _create_button(hass, entry)
         assert result["type"] == "create_entry"
         await hass.async_block_till_done()
+        subentry = next(iter(entry.subentries.values()))
+        entity = SDMLogicalButton(entry, subentry)
+        adapter = entry.runtime_data.zigbee
+        adapter.devices = parse_devices(BRIDGE_DEVICES)
+        adapter.devices_received = True
+        adapter.mqtt_available = True
+        adapter.bridge_state = "online"
+        adapter.inventory_refresh_required = False
+        assert entity.available
 
-        entity_id = "event.sdm_knop_gang"
-        state = hass.states.get(entity_id)
-        assert state is not None and state.state != "unavailable"
+        adapter.availability["Knop gang test"] = "offline"
+        adapter.availability["Knop reserve"] = "online"
+        assert not entity.available
 
-        availability_callback = callbacks["zigbee2mqtt/+/availability"][0]
-        availability_callback(
-            _msg("zigbee2mqtt/Knop gang test/availability", "offline")
-        )
-        availability_callback(
-            _msg("zigbee2mqtt/Knop reserve/availability", "offline")
-        )
-        # Na een MQTT-herverbinding moet eerst de actuele apparatenlijst binnenkomen.
-        callbacks["zigbee2mqtt/bridge/devices"][0](
-            _msg("zigbee2mqtt/bridge/devices", json.dumps(BRIDGE_DEVICES))
-        )
-        await hass.async_block_till_done()
-
-        state = hass.states.get(entity_id)
-        assert entry.runtime_data.zigbee.devices_received is True
-        assert entry.runtime_data.zigbee.mqtt_available is True
-        assert entry.runtime_data.zigbee.availability == {
-            "Knop gang test": "offline",
-            "Knop reserve": "offline",
-        }
-        assert state is not None and state.state == "unavailable"
-
-        # De reserveknop komt terug; de logische knop is opnieuw beschikbaar.
-        availability_callback(
-            _msg("zigbee2mqtt/Knop reserve/availability", "online")
-        )
-        await hass.async_block_till_done()
-        state = hass.states.get(entity_id)
-        assert state is not None and state.state != "unavailable"
+        adapter.availability["Knop gang test"] = "online"
+        assert entity.available
     finally:
         for p in patches:
             p.stop()
 
 
-async def test_logical_button_requires_source_in_synced_device_inventory(hass):
+async def test_logical_button_requires_its_exact_source_in_synced_inventory(hass):
     entry, callbacks, patches = await _setup_with_fake_mqtt(hass)
     try:
-        result = await _create_button(hass, entry, fallback="Knop reserve")
+        result = await _create_button(hass, entry)
         assert result["type"] == "create_entry"
         await hass.async_block_till_done()
         entity_id = "event.sdm_knop_gang"
         assert hass.states.get(entity_id).state != "unavailable"
-
         inventory_callback = callbacks["zigbee2mqtt/bridge/devices"][0]
-        # De hoofdknop ontbreekt, maar de reserveknop staat nog in de actuele lijst.
-        inventory_callback(
-            _msg(
-                "zigbee2mqtt/bridge/devices",
-                json.dumps([BRIDGE_DEVICES[0], BRIDGE_DEVICES[2]]),
-            )
-        )
-        await hass.async_block_till_done()
-        assert hass.states.get(entity_id).state != "unavailable"
-
-        # Geen van beide ingestelde knoppen staat nog in de actuele lijst.
-        inventory_callback(
-            _msg(
-                "zigbee2mqtt/bridge/devices",
-                json.dumps([BRIDGE_DEVICES[0]]),
-            )
-        )
+        # De reserveknop is aanwezig, maar vervangt de gekozen knop niet.
+        inventory_callback(_msg("zigbee2mqtt/bridge/devices", json.dumps([BRIDGE_DEVICES[0], BRIDGE_DEVICES[2]])))
         await hass.async_block_till_done()
         assert hass.states.get(entity_id).state == "unavailable"
-
-        # De reserveknop verschijnt opnieuw in een verse apparatenlijst.
-        inventory_callback(
-            _msg(
-                "zigbee2mqtt/bridge/devices",
-                json.dumps([BRIDGE_DEVICES[0], BRIDGE_DEVICES[2]]),
-            )
-        )
+        # De oorspronkelijke bron komt terug en herstelt alleen zichzelf.
+        inventory_callback(_msg("zigbee2mqtt/bridge/devices", json.dumps(BRIDGE_DEVICES)))
         await hass.async_block_till_done()
         assert hass.states.get(entity_id).state != "unavailable"
     finally:
@@ -620,46 +578,30 @@ async def test_button_ignores_late_actions_until_fresh_inventory_after_mqtt_reco
             p.stop()
 
 
-async def test_button_ignores_actions_from_offline_source_when_fallback_is_available(hass):
+async def test_offline_primary_is_not_replaced_by_another_button(hass):
     entry, callbacks, patches = await _setup_with_fake_mqtt(hass)
     try:
-        result = await _create_button(hass, entry, fallback="Knop reserve")
+        result = await _create_button(hass, entry)
         assert result["type"] == "create_entry"
         await hass.async_block_till_done()
         await _replay_bridge(hass, callbacks)
-
         primary_topic = "zigbee2mqtt/Knop gang test"
-        fallback_topic = "zigbee2mqtt/Knop reserve"
-        callbacks["zigbee2mqtt/+/availability"][0](
-            _msg("zigbee2mqtt/Knop gang test/availability", "offline")
-        )
-
-        # De reservebron houdt de logische knop beschikbaar.
-        state = hass.states.get("event.sdm_knop_gang")
-        assert state is not None and state.state != "unavailable"
-
-        # Een laat bericht van de offline primaire bron mag geen event geven.
-        callbacks[primary_topic][0](
-            _msg(primary_topic, '{"action":"double"}')
-        )
+        callbacks["zigbee2mqtt/+/availability"][0](_msg("zigbee2mqtt/Knop gang test/availability", "offline"))
         await hass.async_block_till_done()
         state = hass.states.get("event.sdm_knop_gang")
+        assert state is not None and state.state == "unavailable"
+        assert "zigbee2mqtt/Knop reserve" not in callbacks
+        callbacks[primary_topic][0](_msg(primary_topic, '{"action":"double"}'))
+        await hass.async_block_till_done()
+        state = hass.states.get("event.sdm_knop_gang")
+        assert state.state == "unavailable"
         assert state.attributes.get("event_type") is None
-
-        # De beschikbare reservebron blijft wel normale acties doorgeven.
-        callbacks[fallback_topic][0](
-            _msg(fallback_topic, '{"action":"toggle"}')
-        )
-        await hass.async_block_till_done()
-        state = hass.states.get("event.sdm_knop_gang")
-        assert state.attributes["event_type"] == "toggle"
-        assert state.attributes["bron"] == "Knop reserve"
     finally:
         for p in patches:
             p.stop()
 
 
-async def test_legacy_button_with_same_primary_and_fallback_subscribes_once(hass):
+async def test_legacy_button_fallback_is_inert(hass):
     entry, callbacks, patches = await _setup_with_fake_mqtt(hass)
     try:
         result = await _create_button(hass, entry)
@@ -673,15 +615,16 @@ async def test_legacy_button_with_same_primary_and_fallback_subscribes_once(hass
             subentry,
             data={
                 **subentry.data,
-                "source_fallback": "Knop gang test",
+                "source_fallback": "Knop reserve",
             },
         )
         await hass.async_block_till_done()
         await _replay_bridge(hass, callbacks)
 
         topic = "zigbee2mqtt/Knop gang test"
-        # Eén fysieke bron mag nooit twee MQTT-handlers voor dezelfde knop hebben.
+        # Oude fallbackconfiguratie blijft inert; reservebron wordt niet geabonneerd.
         assert len(callbacks[topic]) == 1
+        assert "zigbee2mqtt/Knop reserve" not in callbacks
 
         callbacks[topic][0](_msg(topic, '{"action":"single"}'))
         await hass.async_block_till_done()
@@ -742,6 +685,52 @@ async def test_malformed_persisted_event_mapping_and_types_do_not_break_setup(ha
         state = hass.states.get("event.sdm_knop_gang")
         assert state is not None
         assert state.attributes["event_types"] == []
+    finally:
+        for patcher in patches:
+            patcher.stop()
+
+
+async def test_automatic_device_selection_includes_zigbee_buttons(hass: HomeAssistant) -> None:
+    """Automatische selectie maakt van een Zigbee-knop een logisch eventapparaat."""
+    entry, callbacks, patches = await _setup_with_fake_mqtt(hass)
+    try:
+        result = await hass.config_entries.subentries.async_init(
+            (entry.entry_id, "logical_device"), context={"source": "user"}
+        )
+        result = await hass.config_entries.subentries.async_configure(
+            result["flow_id"], {"creation_mode": "device"}
+        )
+        assert result["type"] == "form" and result["step_id"] == "device"
+
+        result = await hass.config_entries.subentries.async_configure(
+            result["flow_id"], {"device_id": "zigbee_button:0x01"}
+        )
+        assert result["type"] == "form" and result["step_id"] == "device_confirm"
+        assert "single" in result["description_placeholders"]["capability_list"]
+        assert "double" in result["description_placeholders"]["capability_list"]
+
+        result = await hass.config_entries.subentries.async_configure(
+            result["flow_id"], {"name": "Automatische knop gang"}
+        )
+        assert result["type"] == "create_entry", result
+        await hass.async_block_till_done()
+
+        subentry = next(iter(entry.subentries.values()))
+        assert subentry.data["type"] == "button"
+        assert subentry.data["source_primary"] == "Knop gang test"
+        assert subentry.data["source_signature"]["zigbee_ieee_address"] == "0x01"
+        assert subentry.data["event_types"] == ["single", "double", "hold"]
+        assert hass.states.get("event.sdm_automatische_knop_gang") is not None
+
+        # Een reeds gekoppelde fysieke knop mag niet opnieuw aangeboden worden.
+        flow = await hass.config_entries.subentries.async_init(
+            (entry.entry_id, "logical_device"), context={"source": "user"}
+        )
+        result = await hass.config_entries.subentries.async_configure(
+            flow["flow_id"], {"creation_mode": "device"}
+        )
+        assert result["type"] == "abort"
+        assert result["reason"] == "no_compatible_devices"
     finally:
         for patcher in patches:
             patcher.stop()

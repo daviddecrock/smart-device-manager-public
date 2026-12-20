@@ -17,6 +17,7 @@ from custom_components.smart_device_manager.const import (
     DOMAIN,
 )
 from custom_components.smart_device_manager import api_whole_device
+from custom_components.smart_device_manager.core import dashboard_scope
 from custom_components.smart_device_manager.api_replacement import (
     _apply_subentry_source_updates,
     _parent_replacement_plan,
@@ -106,7 +107,7 @@ async def _grouped_fixture(hass: HomeAssistant, *, same_old_device=True):
 
 
 def test_bounded_integration_scope_includes_nested_entity_id_attributes(
-    hass: HomeAssistant,
+    hass: HomeAssistant, monkeypatch
 ):
     helper = _register_entity(
         hass, "sensor", "choreops", "dashboard_helper", "choreops_dashboard_helper"
@@ -125,7 +126,15 @@ def test_bounded_integration_scope_includes_nested_entity_id_attributes(
         },
     )
 
-    resolved = api_whole_device._integration_scope_entity_ids(hass, "choreops")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            dashboard_scope,
+            "entity_sources",
+            lambda _hass: {helper.entity_id: {"domain": "choreops"}},
+        )
+        resolved = api_whole_device._integration_scope_entity_ids(
+            hass, "choreops"
+        )
 
     assert helper.entity_id in resolved
     assert {
@@ -2028,7 +2037,15 @@ async def test_logical_delete_ignores_unrelated_dynamic_dashboard_entity_ids(
     })
     monkeypatch.setattr(api_whole_device, "async_build_overview", fake_overview)
 
-    result = await api_whole_device._scan_parent_usage(hass, entry, parent_id)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            dashboard_scope,
+            "entity_sources",
+            lambda _hass: {helper.entity_id: {"domain": "choreops"}},
+        )
+        result = await api_whole_device._scan_parent_usage(
+            hass, entry, parent_id
+        )
 
     assert result["scan_status"] == "complete"
     assert result["reference_count"] == 0
@@ -2103,7 +2120,15 @@ async def test_logical_delete_attributes_bounded_integration_lookup_through_stat
     })
     monkeypatch.setattr(api_whole_device, "async_build_overview", fake_overview)
 
-    result = await api_whole_device._scan_parent_usage(hass, entry, parent_id)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            dashboard_scope,
+            "entity_sources",
+            lambda _hass: {helper.entity_id: {"domain": "choreops"}},
+        )
+        result = await api_whole_device._scan_parent_usage(
+            hass, entry, parent_id
+        )
 
     assert result["scan_status"] == "complete"
     assert result["reference_count"] == 0
@@ -2247,3 +2272,119 @@ async def test_logical_delete_ignores_unrelated_yaml_template_fields_for_coverag
     assert result["reference_count"] == 0
     assert result["possible_reference_count"] == 0
     assert result["scan_errors"] == []
+
+
+async def test_zigbee_button_replacement_preview_apply_and_rollback(
+    hass: HomeAssistant, hass_ws_client
+):
+    from custom_components.smart_device_manager.adapters.zigbee2mqtt.parser import parse_devices
+
+    data = {
+        "name": "Knop gang",
+        "type": "button",
+        CONF_SOURCE_PRIMARY: "Knop gang test",
+        CONF_SOURCE_SIGNATURE: {
+            "zigbee_ieee_address": "0x01", "manufacturer": "Tuya", "model": "TS0041"
+        },
+        "event_types": ["press", "double", "hold"],
+        "event_map": "single=press",
+    }
+    subentry_data = ConfigSubentryData(
+        data=data, subentry_type="logical_device", title="Knop gang", unique_id=None
+    )
+    entry = await _setup(hass, [subentry_data])
+    parent_id = next(iter(entry.subentries))
+    adapter = entry.runtime_data.zigbee
+    adapter.devices = parse_devices([
+        {"ieee_address": "0x00", "friendly_name": "Coordinator", "type": "Coordinator"},
+        {
+            "ieee_address": "0x01", "friendly_name": "Knop gang test", "type": "EndDevice",
+            "supported": True, "definition": {
+                "vendor": "Tuya", "model": "TS0041",
+                "exposes": [{"type": "enum", "property": "action", "values": ["single", "double", "hold"]}],
+            },
+        },
+        {
+            "ieee_address": "0x02", "friendly_name": "Knop reserve", "type": "EndDevice",
+            "supported": True, "definition": {
+                "vendor": "Moes", "model": "X",
+                "exposes": [{"type": "enum", "property": "action", "values": ["toggle", "long", "quadruple", "triple"]}],
+            },
+        },
+    ])
+    adapter.devices_received = True
+    adapter.mqtt_available = True
+    adapter.bridge_state = "online"
+
+    preview = api_whole_device._build_whole_replacement_preview(hass, entry, parent_id)
+    assert preview["replacement_kind"] == "zigbee_button"
+    assert preview["old_device_id"] == "0x01"
+    assert [item["device_id"] for item in preview["devices"]] == ["0x02"]
+    assert len(preview["devices"][0]["actions"]) == 4
+    assert preview["capabilities"][0]["event_types"] == ["press", "double", "hold"]
+
+    client = await hass_ws_client(hass)
+    await client.send_json({
+        "id": 1,
+        "type": f"{DOMAIN}/whole_replacement_apply",
+        "parent_id": parent_id,
+        "candidate_device_id": "0x02",
+        "preview_token": preview["preview_token"],
+        "candidate_entities": {},
+        "missing_capability_ids": [],
+        "button_action_mapping": {
+            "toggle": "press", "long": "double"
+        },
+        "button_new_event_types": ["quadruple"],
+    })
+    applied = await client.receive_json()
+    assert applied["success"] is True, applied
+    await hass.async_block_till_done()
+    updated = entry.subentries[parent_id].data
+    transaction_id = updated["source_replacement_history"][-1]["transaction_id"]
+    assert updated[CONF_SOURCE_PRIMARY] == "Knop reserve"
+    assert updated[CONF_SOURCE_SIGNATURE]["zigbee_ieee_address"] == "0x02"
+    assert updated["event_types"] == ["press", "double", "hold", "quadruple"]
+    assert updated["event_map"] == "long=double\nquadruple=quadruple\ntoggle=press"
+    assert updated["source_replacement_history"][-1]["rollback_supported"] is True
+
+    # The subentry update may reinitialize the adapter. Rollback is allowed
+    # only after the original IEEE device is present in a fresh inventory.
+    adapter = entry.runtime_data.zigbee
+    adapter.devices = parse_devices([
+        {"ieee_address": "0x00", "friendly_name": "Coordinator", "type": "Coordinator"},
+        {
+            "ieee_address": "0x01", "friendly_name": "Knop gang test", "type": "EndDevice",
+            "supported": True, "definition": {
+                "vendor": "Tuya", "model": "TS0041",
+                "exposes": [{"type": "enum", "property": "action", "values": ["single", "double", "hold"]}],
+            },
+        },
+        {
+            "ieee_address": "0x02", "friendly_name": "Knop reserve", "type": "EndDevice",
+            "supported": True, "definition": {
+                "vendor": "Moes", "model": "X",
+                "exposes": [{"type": "enum", "property": "action", "values": ["toggle", "long", "quadruple", "triple"]}],
+            },
+        },
+    ])
+    adapter.devices_received = True
+    adapter.mqtt_available = True
+    adapter.bridge_state = "online"
+    adapter.inventory_refresh_required = False
+
+    await client.send_json({
+        "id": 2,
+        "type": f"{DOMAIN}/replacement_rollback",
+        "logical_id": parent_id,
+        "transaction_id": transaction_id,
+    })
+    rolled_back = await client.receive_json()
+    assert rolled_back["success"] is True, rolled_back
+    await hass.async_block_till_done()
+    restored = entry.subentries[parent_id].data
+    assert restored[CONF_SOURCE_PRIMARY] == "Knop gang test"
+    assert restored[CONF_SOURCE_SIGNATURE]["zigbee_ieee_address"] == "0x01"
+    assert restored["event_types"] == ["press", "double", "hold"]
+    assert restored["event_map"] == "single=press"
+    assert restored["source_replacement_history"][-1]["status"] == "rolled_back"
