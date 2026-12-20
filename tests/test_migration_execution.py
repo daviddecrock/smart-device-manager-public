@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
+import logging
 import os
 
 import pytest
@@ -21,6 +23,28 @@ from custom_components.smart_device_manager.core.migration_execution import (
     prepare_yaml_file_changes,
     restore_yaml_backups,
 )
+
+
+@pytest.fixture(autouse=True)
+def mock_group_config_entry_reload(request, monkeypatch):
+    """Keep MockConfigEntry tests focused on SDM orchestration, not HA setup."""
+    if "hass" not in inspect.signature(request.function).parameters:
+        yield
+        return
+
+    hass = request.getfixturevalue("hass")
+    real_reload = hass.config_entries.async_reload
+
+    async def reload_entry(entry_id):
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if entry is not None and entry.domain == "group":
+            from homeassistant.config_entries import ConfigEntryState
+
+            return entry.state is ConfigEntryState.LOADED
+        return await real_reload(entry_id)
+
+    monkeypatch.setattr(hass.config_entries, "async_reload", reload_entry)
+    yield
 
 
 def _plan_item(path: str, content: str, source: str, replacement: str) -> dict:
@@ -460,6 +484,34 @@ def test_storage_dashboard_rollback_reports_conflict_without_overwriting_user_ed
 
 
 
+def test_apply_prepared_yaml_changes_logs_each_file(tmp_path, caplog):
+    first = 'entity_id: "light.old_one"\n'
+    second = 'entity_id: "light.old_two"\n'
+    (tmp_path / "first.yaml").write_text(first, encoding="utf-8")
+    (tmp_path / "second.yaml").write_text(second, encoding="utf-8")
+    prepared = prepare_yaml_file_changes(
+        tmp_path,
+        [
+            _plan_item("first.yaml", first, "light.old_one", '"light.sdm_one"'),
+            _plan_item("second.yaml", second, "light.old_two", '"light.sdm_two"'),
+        ],
+    )
+    caplog.set_level(logging.INFO, logger=migration_files.__name__)
+
+    apply_prepared_yaml_changes(tmp_path, prepared)
+
+    messages = [record.getMessage() for record in caplog.records]
+    for path in ("first.yaml", "second.yaml"):
+        assert any(
+            f"SDM migration file replacement started: path={path}" in message
+            for message in messages
+        )
+        assert any(
+            f"SDM migration file replacement completed: path={path}" in message
+            for message in messages
+        )
+
+
 def test_apply_and_rollback_restore_exact_original_bytes(tmp_path):
     original = 'entity_id: "light.old_lamp"\nname: Keuken\n'
     path = tmp_path / "automations.yaml"
@@ -739,6 +791,17 @@ async def test_preexisting_sdm_device_reference_is_saved_for_rollback_choice(has
         transaction = await async_apply_yaml_migration(hass, storage, plan)
         persisted = storage.get_recovery_transaction(transaction["id"])
         assert persisted["metadata"]["preexisting_sdm_reference_count"] == 1
+        reference_keys = persisted["metadata"]["rollback_reference_keys"]
+        assert {
+            "reference_type": "device_id",
+            "source_id": "physical-device-new",
+            "target_id": "sdm-device-new",
+        } in reference_keys
+        assert {
+            "reference_type": "device_id",
+            "source_id": "physical-device-existing",
+            "target_id": "sdm-device-existing",
+        } in reference_keys
         manifest = persisted["items"][0]["preexisting_sdm_references"]
         assert len(manifest) == 1
         assert manifest[0]["reference_type"] == "device_id"
@@ -2002,7 +2065,9 @@ async def test_multi_group_rollback_resumes_after_partial_group_restore(hass, mo
     assert restored["rollback_verification"]["groups_restored"] == 2
 
 
-async def test_group_config_entry_is_part_of_recoverable_migration_transaction(hass):
+async def test_group_config_entry_is_part_of_recoverable_migration_transaction(
+    hass, monkeypatch
+):
     from pathlib import Path
 
     from homeassistant.config_entries import ConfigEntryState
@@ -2037,6 +2102,24 @@ async def test_group_config_entry_is_part_of_recoverable_migration_transaction(h
     automation_original = f"entity_id: {source}\n"
     automation_path.write_text(automation_original, encoding="utf-8")
     reload_group_snapshots = []
+    group_reload_calls = []
+
+    async def fake_group_reload(entry_id):
+        group_reload_calls.append(entry_id)
+        return True
+
+    async def unexpected_global_task_drain():
+        raise AssertionError(
+            "Group migration must not wait for unrelated Home Assistant tasks"
+        )
+
+    monkeypatch.setattr(
+        hass.config_entries, "async_reload", fake_group_reload
+    )
+    real_async_block_till_done = hass.async_block_till_done
+    monkeypatch.setattr(
+        hass, "async_block_till_done", unexpected_global_task_drain
+    )
 
     async def fake_automation_reload(_call):
         reload_group_snapshots.append(dict(group.options))
@@ -2089,8 +2172,13 @@ async def test_group_config_entry_is_part_of_recoverable_migration_transaction(h
         assert dict(group.options) == original_options
         assert restored["rollback_verification"]["groups_restored"] == 1
         assert reload_group_snapshots == [migrated_options, original_options]
+        assert group_reload_calls == [group.entry_id, group.entry_id]
         assert automation_path.read_text(encoding="utf-8") == automation_original
     finally:
+        # Restore HA's normal task drain before pytest tears down hass.
+        monkeypatch.setattr(
+            hass, "async_block_till_done", real_async_block_till_done
+        )
         automation_path.unlink(missing_ok=True)
         folder.rmdir()
 
@@ -5136,3 +5224,242 @@ async def test_rollback_retry_preserves_existing_keep_recovery_choice(monkeypatc
 
     assert result["status"] == "rollback_pending"
     assert storage.retention_choices == [True]
+
+
+
+@pytest.mark.asyncio
+async def test_timed_migration_step_logs_duration_and_returns_result(caplog):
+    """A slow migration dependency has an identifiable start and completion."""
+    from custom_components.smart_device_manager.core.migration_execution import _async_timed_step
+
+    caplog.set_level(
+        "INFO",
+        logger="custom_components.smart_device_manager.core.migration_execution",
+    )
+
+    async def operation():
+        return "complete"
+
+    assert await _async_timed_step("test.dependency", operation()) == "complete"
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("SDM migration step started: test.dependency" in m for m in messages)
+    assert any("SDM migration step completed: test.dependency duration_ms=" in m for m in messages)
+
+
+@pytest.mark.asyncio
+async def test_timed_migration_step_logs_failure_and_reraises(caplog):
+    """A failed migration dependency is logged without changing its exception."""
+    from custom_components.smart_device_manager.core.migration_execution import _async_timed_step
+
+    caplog.set_level(
+        "WARNING",
+        logger="custom_components.smart_device_manager.core.migration_execution",
+    )
+
+    async def operation():
+        raise RuntimeError("controlled failure")
+
+    with pytest.raises(RuntimeError, match="controlled failure"):
+        await _async_timed_step("test.dependency", operation())
+
+    assert any(
+        "SDM migration step failed: test.dependency" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+
+@pytest.mark.asyncio
+async def test_automation_reload_timing_is_logged(caplog):
+    """The service call has a distinct start and completion log."""
+    from custom_components.smart_device_manager.core.migration_execution import (
+        _async_reload_automations_if_needed,
+    )
+
+    calls = []
+
+    class Services:
+        async def async_call(self, domain, service, data, *, blocking):
+            calls.append((domain, service, data, blocking))
+
+    class Hass:
+        services = Services()
+
+    caplog.set_level(
+        "INFO",
+        logger="custom_components.smart_device_manager.core.migration_execution",
+    )
+    assert await _async_reload_automations_if_needed(Hass(), True) is True
+    assert calls == [("automation", "reload", {}, True)]
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("SDM migration step started: automation.reload" in m for m in messages)
+    assert any("SDM migration step completed: automation.reload duration_ms=" in m for m in messages)
+
+
+@pytest.mark.asyncio
+async def test_automation_reload_not_required_is_not_logged(caplog):
+    """A migration without automation changes does not call or log a reload."""
+    from custom_components.smart_device_manager.core.migration_execution import (
+        _async_reload_automations_if_needed,
+    )
+
+    class Hass:
+        class Services:
+            async def async_call(self, *_args, **_kwargs):
+                raise AssertionError("automation.reload must not run")
+
+        services = Services()
+
+    caplog.set_level(
+        "INFO",
+        logger="custom_components.smart_device_manager.core.migration_execution",
+    )
+    assert await _async_reload_automations_if_needed(Hass(), False) is False
+    assert not any("automation.reload" in record.getMessage() for record in caplog.records)
+
+
+
+@pytest.mark.asyncio
+async def test_timed_migration_step_logs_cancellation_and_reraises(caplog):
+    """Cancellation is identified separately from an operation failure."""
+    from custom_components.smart_device_manager.core.migration_execution import _async_timed_step
+
+    started = asyncio.Event()
+
+    async def operation():
+        started.set()
+        await asyncio.Event().wait()
+
+    caplog.set_level(
+        "INFO",
+        logger="custom_components.smart_device_manager.core.migration_execution",
+    )
+    task = asyncio.create_task(_async_timed_step("test.cancelled_dependency", operation()))
+    await started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("SDM migration step started: test.cancelled_dependency" in m for m in messages)
+    assert any("SDM migration step cancelled: test.cancelled_dependency duration_ms=" in m for m in messages)
+    assert not any("SDM migration step failed: test.cancelled_dependency" in m for m in messages)
+
+
+
+@pytest.mark.asyncio
+async def test_migration_lock_wait_logs_cancellation(caplog):
+    """Cancellation while queued for the migration lock has a terminal timing log."""
+    from custom_components.smart_device_manager.core.migration_execution import (
+        async_apply_yaml_migration,
+    )
+
+    class Storage:
+        migration_lock = asyncio.Lock()
+
+    storage = Storage()
+    await storage.migration_lock.acquire()
+    caplog.set_level(
+        "INFO",
+        logger="custom_components.smart_device_manager.core.migration_execution",
+    )
+    task = asyncio.create_task(async_apply_yaml_migration(object(), storage, {}))
+    await asyncio.sleep(0)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    storage.migration_lock.release()
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("SDM migration step started: migration_lock_wait" in m for m in messages)
+    assert any("SDM migration step cancelled: migration_lock_wait duration_ms=" in m for m in messages)
+
+
+def test_missing_storage_dashboard_is_skipped_and_never_recreated(tmp_path):
+    original_text = json.dumps({
+        "version": 1,
+        "minor_version": 1,
+        "key": "lovelace",
+        "data": {"config": {"views": []}},
+    }, separators=(",", ":"))
+    backup = {
+        "path": ".storage/lovelace.dashboard_test",
+        "original_text": original_text,
+        "original_sha256": hashlib.sha256(original_text.encode()).hexdigest(),
+        "migrated_sha256": hashlib.sha256(b"migrated").hexdigest(),
+        "mode": 0o600,
+        "kind": "dashboard_storage",
+    }
+
+    first = restore_yaml_backups(tmp_path, [backup])
+
+    assert first["success"] is True
+    assert first["failed_files"] == []
+    assert first["file_results"] == [{
+        "path": ".storage/lovelace.dashboard_test",
+        "status": "skipped",
+        "reason": "dashboard_storage_file_missing_manual_backup_required",
+    }]
+    path = tmp_path / ".storage" / "lovelace.dashboard_test"
+    assert not path.exists()
+
+    # Even if the user later restores a file from a Home Assistant backup,
+    # retrying SDM rollback must not overwrite or recreate it from SDM data.
+    path.parent.mkdir(parents=True)
+    ha_backup_content = '{"restored":"by_home_assistant_backup"}'
+    path.write_text(ha_backup_content, encoding="utf-8")
+    second = restore_yaml_backups(
+        tmp_path,
+        [backup],
+        previous_file_results=first["file_results"],
+    )
+
+    assert second["success"] is True
+    assert second["failed_files"] == []
+    assert second["file_results"] == first["file_results"]
+    assert path.read_text(encoding="utf-8") == ha_backup_content
+
+
+def test_dashboard_runtime_preflight_failure_is_not_a_file_restore_failure():
+    from custom_components.smart_device_manager.core.migration_execution import (
+        _rollback_component_results,
+    )
+
+    backup = {
+        "path": ".storage/lovelace.dashboard_test",
+        "kind": "dashboard_storage",
+    }
+    result = {
+        "file_results": [{
+            "path": backup["path"],
+            "status": "not_run",
+            "reason": "dashboard_runtime_restore_unavailable",
+        }],
+        "dashboard_runtime_results": [{
+            "path": backup["path"],
+            "status": "failed",
+            "reason": "dashboard_runtime_restore_unavailable",
+        }],
+    }
+
+    components = _rollback_component_results([backup], result)
+
+    assert components == [
+        {
+            "component": "file",
+            "path": backup["path"],
+            "status": "not_run",
+            "raw_status": "not_run",
+            "reason": "dashboard_runtime_restore_unavailable",
+            "reference_results": [],
+        },
+        {
+            "component": "dashboard_runtime",
+            "path": backup["path"],
+            "status": "failed",
+            "raw_status": "failed",
+            "reason": "dashboard_runtime_restore_unavailable",
+        },
+    ]
